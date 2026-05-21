@@ -3,30 +3,35 @@
 //! [`HostMemory`] wraps [`trtx_sys::nvinfer1::IHostMemory`] (C++ [`nvinfer1::IHostMemory`](https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_i_host_memory.html)).
 
 use core::slice;
-use cxx::UniquePtr;
 use std::marker::PhantomData;
 use std::ops::Deref;
-use trtx_sys::nvinfer1::{self};
+use trtx_sys::nvinfer1;
+use trtx_sys::shim::{
+    trtx_host_memory_data, trtx_host_memory_destroy, trtx_host_memory_size,
+    trtx_host_memory_type, TrtxHostMemory,
+};
 use trtx_sys::DataType;
 
 /// [`trtx_sys::nvinfer1::IHostMemory`] — C++ [`nvinfer1::IHostMemory`](https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_i_host_memory.html).
 pub struct HostMemory<'builder> {
-    pub(crate) inner: UniquePtr<nvinfer1::IHostMemory>,
+    inner: *mut TrtxHostMemory,
     _builder: PhantomData<&'builder nvinfer1::IBuilder>,
     #[cfg(feature = "mock")]
     mock_data: Vec<u8>,
 }
 
 impl<'builder> HostMemory<'builder> {
-    /// assumes ownership of ref
+    /// Assumes ownership of the pointer; the C++ `IHostMemory` will be deleted
+    /// when this `HostMemory` is dropped. The pointer flavor is whatever the
+    /// caller has handy (raw `nvinfer1::IHostMemory*` from autocxx during the
+    /// migration, or `TrtxHostMemory*` from the flat C shim) — both are
+    /// bit-compatible representations of the same C++ object.
     pub(crate) unsafe fn from_raw(ptr: *mut nvinfer1::IHostMemory) -> Self {
-        unsafe {
-            HostMemory {
-                inner: UniquePtr::from_raw(ptr),
-                _builder: Default::default(),
-                #[cfg(feature = "mock")]
-                mock_data: Default::default(),
-            }
+        HostMemory {
+            inner: ptr as *mut TrtxHostMemory,
+            _builder: Default::default(),
+            #[cfg(feature = "mock")]
+            mock_data: Default::default(),
         }
     }
 
@@ -34,7 +39,16 @@ impl<'builder> HostMemory<'builder> {
         if cfg!(feature = "mock") {
             DataType::kINT8
         } else {
-            self.inner.type_().into()
+            let raw = unsafe { trtx_host_memory_type(self.inner) };
+            unsafe { std::mem::transmute::<i32, DataType>(raw) }
+        }
+    }
+}
+
+impl Drop for HostMemory<'_> {
+    fn drop(&mut self) {
+        if !self.inner.is_null() {
+            unsafe { trtx_host_memory_destroy(self.inner) };
         }
     }
 }
@@ -48,7 +62,11 @@ impl<'memory> AsRef<[u8]> for HostMemory<'memory> {
 #[cfg(not(feature = "mock"))]
 impl<'memory> AsRef<[u8]> for HostMemory<'memory> {
     fn as_ref(&self) -> &'memory [u8] {
-        unsafe { slice::from_raw_parts(self.inner.data() as *const u8, self.inner.size()) }
+        unsafe {
+            let ptr = trtx_host_memory_data(self.inner) as *const u8;
+            let len = trtx_host_memory_size(self.inner);
+            slice::from_raw_parts(ptr, len)
+        }
     }
 }
 
