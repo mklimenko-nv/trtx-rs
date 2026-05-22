@@ -4,17 +4,31 @@
 
 use std::path::PathBuf;
 
-use cxx::UniquePtr;
 use std::ffi::{c_void, CString};
 use trtx_sys::nvonnxparser;
+use trtx_sys::shim::{self as shim, TrtxOnnxParser};
 
 use crate::error::{Error, Result};
 use crate::logger::Logger;
 use crate::network::NetworkDefinition;
 
+/// Owns a [`TrtxOnnxParser`] and frees it on drop. Wrapping in a dedicated
+/// non-generic struct keeps dropck from constraining the `'network` lifetime on
+/// the outer [`OnnxParser`].
+struct ParserHandle(*mut TrtxOnnxParser);
+
+impl Drop for ParserHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { shim::trtx_onnx_parser_destroy(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
 /// [`trtx_sys::nvonnxparser::IParser`] — C++ [`nvonnxparser::IParser`](https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvonnxparser_1_1_i_parser.html).
 pub struct OnnxParser<'network> {
-    inner: UniquePtr<nvonnxparser::IParser>,
+    inner: ParserHandle,
     network: NetworkDefinition<'network>,
 }
 
@@ -35,7 +49,7 @@ impl<'parser> OnnxParser<'parser> {
     /// before the network build is finished (as the parser holds the weights).
     ///
     /// Use [OnnxParser::network], [OnnxParser::network_mut] to get a borrow to the network
-    pub fn new(network: NetworkDefinition<'parser>, logger: &Logger) -> Result<Self> {
+    pub fn new(mut network: NetworkDefinition<'parser>, logger: &Logger) -> Result<Self> {
         #[cfg(not(feature = "mock"))]
         {
             let network_ptr = network.inner.as_mut_ptr();
@@ -77,39 +91,36 @@ impl<'parser> OnnxParser<'parser> {
                 return Err(Error::Runtime("Failed to create ONNX parser".to_string()));
             }
             Ok(OnnxParser {
-                inner: unsafe { UniquePtr::from_raw(parser_ptr) },
+                inner: ParserHandle(parser_ptr as *mut TrtxOnnxParser),
                 network,
             })
         }
         #[cfg(feature = "mock")]
         Ok(OnnxParser {
-            inner: UniquePtr::null(),
+            inner: ParserHandle(std::ptr::null_mut()),
             network,
         })
     }
 
     pub fn parse_from_file(&mut self, path: &str, verbosity: i32) -> Result<()> {
         let cpath = CString::new(path)?;
-        unsafe {
-            if self
-                .inner
-                .pin_mut()
-                .parseFromFile(cpath.as_ptr(), verbosity.into())
-            {
-                Ok(())
-            } else {
-                Err(Error::FailedToParseOnnx(PathBuf::from(path)))
-            }
+        let ok = unsafe {
+            shim::trtx_onnx_parser_parse_from_file(self.inner.0, cpath.as_ptr(), verbosity)
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(Error::FailedToParseOnnx(PathBuf::from(path)))
         }
     }
 
     pub fn parse(&mut self, model_bytes: &[u8]) -> Result<()> {
         #[cfg(not(feature = "mock"))]
         {
-            if self.inner.is_null() {
+            if self.inner.0.is_null() {
                 return Err(Error::Runtime("Invalid parser".to_string()));
             }
-            let parser_ptr = self.inner.as_mut_ptr() as *mut c_void;
+            let parser_ptr = self.inner.0 as *mut c_void;
             let success = unsafe {
                 trtx_sys::parser_parse(
                     parser_ptr,
@@ -153,6 +164,7 @@ impl<'parser> OnnxParser<'parser> {
         &mut self.network
     }
 }
+
 
 #[cfg(test)]
 mod tests {

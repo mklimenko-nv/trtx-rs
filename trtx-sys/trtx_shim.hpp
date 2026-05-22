@@ -48,6 +48,14 @@ typedef struct TrtxAttention TrtxAttention;
 typedef struct TrtxLoop TrtxLoop;
 typedef struct TrtxIfConditional TrtxIfConditional;
 typedef struct TrtxNetworkDefinition TrtxNetworkDefinition;
+typedef struct TrtxBuilder TrtxBuilder;
+typedef struct TrtxBuilderConfig TrtxBuilderConfig;
+typedef struct TrtxRuntime TrtxRuntime;
+typedef struct TrtxCudaEngine TrtxCudaEngine;
+typedef struct TrtxExecutionContext TrtxExecutionContext;
+typedef struct TrtxRuntimeConfig TrtxRuntimeConfig;
+typedef struct TrtxRefitter TrtxRefitter;
+typedef struct TrtxOnnxParser TrtxOnnxParser;
 
 /* Weights is a POD passed by value (mirrors nvinfer1::Weights). The .cpp has
  * a static_assert that the layouts match. */
@@ -438,6 +446,200 @@ TrtxLayer *trtx_network_add_normalization(
 TrtxLayer *trtx_network_add_normalization_v2(
     TrtxNetworkDefinition *net, TrtxTensor *input, TrtxTensor *scale, TrtxTensor *bias, uint32_t axes_mask);
 TrtxLayer *trtx_network_add_grid_sample(TrtxNetworkDefinition *net, TrtxTensor *input, TrtxTensor *grid);
+
+/* ============================================================================
+ * IBuilder - https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_i_builder.html
+ *
+ * The builder must be destroyed by the caller.
+ * ============================================================================ */
+
+TrtxNetworkDefinition *trtx_builder_create_network_v2(TrtxBuilder *b, uint32_t flags);
+TrtxBuilderConfig *trtx_builder_create_builder_config(TrtxBuilder *b);
+TrtxHostMemory *trtx_builder_build_serialized_network(
+    TrtxBuilder *b, TrtxNetworkDefinition *net, TrtxBuilderConfig *config);
+TrtxOptimizationProfile *trtx_builder_create_optimization_profile(TrtxBuilder *b);
+void trtx_builder_set_error_recorder(TrtxBuilder *b, void *recorder);
+void trtx_builder_destroy(TrtxBuilder *b);
+
+/* ============================================================================
+ * IBuilderConfig - https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_i_builder_config.html
+ *
+ * Created by IBuilder::createBuilderConfig; must be destroyed by the caller.
+ * `progress_monitor` is a void* to IProgressMonitor (from the C++ bridge).
+ * ============================================================================ */
+
+void trtx_builder_config_set_progress_monitor(TrtxBuilderConfig *c, void *progress_monitor);
+void trtx_builder_config_set_memory_pool_limit(TrtxBuilderConfig *c, int32_t pool, size_t size);
+size_t trtx_builder_config_get_memory_pool_limit(TrtxBuilderConfig const *c, int32_t pool);
+void trtx_builder_config_set_profiling_verbosity(TrtxBuilderConfig *c, int32_t verbosity);
+int32_t trtx_builder_config_get_profiling_verbosity(TrtxBuilderConfig const *c);
+void trtx_builder_config_set_avg_timing_iterations(TrtxBuilderConfig *c, int32_t n);
+int32_t trtx_builder_config_get_avg_timing_iterations(TrtxBuilderConfig const *c);
+void trtx_builder_config_set_engine_capability(TrtxBuilderConfig *c, int32_t cap);
+int32_t trtx_builder_config_get_engine_capability(TrtxBuilderConfig const *c);
+void trtx_builder_config_set_flags(TrtxBuilderConfig *c, uint32_t flags);
+uint32_t trtx_builder_config_get_flags(TrtxBuilderConfig const *c);
+void trtx_builder_config_set_flag(TrtxBuilderConfig *c, int32_t flag);
+void trtx_builder_config_clear_flag(TrtxBuilderConfig *c, int32_t flag);
+int32_t trtx_builder_config_get_flag(TrtxBuilderConfig const *c, int32_t flag);
+void trtx_builder_config_set_dla_core(TrtxBuilderConfig *c, int32_t dla_core);
+int32_t trtx_builder_config_get_dla_core(TrtxBuilderConfig const *c);
+void trtx_builder_config_set_default_device_type(TrtxBuilderConfig *c, int32_t device_type);
+int32_t trtx_builder_config_get_default_device_type(TrtxBuilderConfig const *c);
+void trtx_builder_config_reset(TrtxBuilderConfig *c);
+int32_t trtx_builder_config_get_nb_optimization_profiles(TrtxBuilderConfig const *c);
+int32_t trtx_builder_config_add_optimization_profile(
+    TrtxBuilderConfig *c, TrtxOptimizationProfile *profile);
+int32_t trtx_builder_config_set_tactic_sources(TrtxBuilderConfig *c, uint32_t sources);
+uint32_t trtx_builder_config_get_tactic_sources(TrtxBuilderConfig const *c);
+void trtx_builder_config_set_preview_feature(TrtxBuilderConfig *c, int32_t feature, int32_t enable);
+int32_t trtx_builder_config_get_preview_feature(TrtxBuilderConfig const *c, int32_t feature);
+void trtx_builder_config_set_builder_optimization_level(TrtxBuilderConfig *c, int32_t level);
+int32_t trtx_builder_config_get_builder_optimization_level(TrtxBuilderConfig *c);
+void trtx_builder_config_set_hardware_compatibility_level(TrtxBuilderConfig *c, int32_t level);
+int32_t trtx_builder_config_get_hardware_compatibility_level(TrtxBuilderConfig const *c);
+void trtx_builder_config_set_max_aux_streams(TrtxBuilderConfig *c, int32_t n);
+int32_t trtx_builder_config_get_max_aux_streams(TrtxBuilderConfig const *c);
+void trtx_builder_config_set_runtime_platform(TrtxBuilderConfig *c, int32_t platform);
+int32_t trtx_builder_config_get_runtime_platform(TrtxBuilderConfig const *c);
+void trtx_builder_config_set_max_nb_tactics(TrtxBuilderConfig *c, int32_t n);
+int32_t trtx_builder_config_get_max_nb_tactics(TrtxBuilderConfig const *c);
+int32_t trtx_builder_config_set_tiling_optimization_level(TrtxBuilderConfig *c, int32_t level);
+int32_t trtx_builder_config_get_tiling_optimization_level(TrtxBuilderConfig const *c);
+int32_t trtx_builder_config_set_l2_limit_for_tiling(TrtxBuilderConfig *c, int64_t size);
+int64_t trtx_builder_config_get_l2_limit_for_tiling(TrtxBuilderConfig const *c);
+int32_t trtx_builder_config_set_nb_compute_capabilities(TrtxBuilderConfig *c, int32_t n);
+int32_t trtx_builder_config_get_nb_compute_capabilities(TrtxBuilderConfig const *c);
+int32_t trtx_builder_config_set_compute_capability(TrtxBuilderConfig *c, int32_t cc, int32_t index);
+int32_t trtx_builder_config_get_compute_capability(TrtxBuilderConfig const *c, int32_t index);
+void trtx_builder_config_destroy(TrtxBuilderConfig *c);
+
+/* ============================================================================
+ * IRuntime - https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_i_runtime.html
+ * ============================================================================ */
+
+TrtxCudaEngine *trtx_runtime_deserialize_cuda_engine(
+    TrtxRuntime *r, void const *blob, size_t blob_size);
+void trtx_runtime_destroy(TrtxRuntime *r);
+
+/* ============================================================================
+ * ICudaEngine - https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_i_cuda_engine.html
+ * ============================================================================ */
+
+char const *trtx_cuda_engine_get_name(TrtxCudaEngine const *e);
+int32_t trtx_cuda_engine_get_nb_io_tensors(TrtxCudaEngine const *e);
+char const *trtx_cuda_engine_get_io_tensor_name(TrtxCudaEngine const *e, int32_t index);
+TrtxDims trtx_cuda_engine_get_tensor_shape(TrtxCudaEngine const *e, char const *name);
+int32_t trtx_cuda_engine_get_tensor_data_type(TrtxCudaEngine const *e, char const *name);
+int32_t trtx_cuda_engine_get_nb_layers(TrtxCudaEngine const *e);
+int32_t trtx_cuda_engine_get_nb_optimization_profiles(TrtxCudaEngine const *e);
+int32_t trtx_cuda_engine_get_nb_aux_streams(TrtxCudaEngine const *e);
+int32_t trtx_cuda_engine_get_tensor_io_mode(TrtxCudaEngine const *e, char const *name);
+int32_t trtx_cuda_engine_get_tensor_location(TrtxCudaEngine const *e, char const *name);
+int32_t trtx_cuda_engine_get_tensor_format(TrtxCudaEngine const *e, char const *name);
+int32_t trtx_cuda_engine_get_tensor_format_for_profile(
+    TrtxCudaEngine const *e, char const *name, int32_t profile_index);
+char const *trtx_cuda_engine_get_tensor_format_desc(TrtxCudaEngine const *e, char const *name);
+char const *trtx_cuda_engine_get_tensor_format_desc_for_profile(
+    TrtxCudaEngine const *e, char const *name, int32_t profile_index);
+int32_t trtx_cuda_engine_get_tensor_vectorized_dim(TrtxCudaEngine const *e, char const *name);
+int32_t trtx_cuda_engine_get_tensor_vectorized_dim_for_profile(
+    TrtxCudaEngine const *e, char const *name, int32_t profile_index);
+int32_t trtx_cuda_engine_get_tensor_bytes_per_component(TrtxCudaEngine const *e, char const *name);
+int32_t trtx_cuda_engine_get_tensor_bytes_per_component_for_profile(
+    TrtxCudaEngine const *e, char const *name, int32_t profile_index);
+int32_t trtx_cuda_engine_get_tensor_components_per_element(TrtxCudaEngine const *e, char const *name);
+int32_t trtx_cuda_engine_get_tensor_components_per_element_for_profile(
+    TrtxCudaEngine const *e, char const *name, int32_t profile_index);
+TrtxEngineInspector *trtx_cuda_engine_create_engine_inspector(TrtxCudaEngine *e);
+TrtxExecutionContext *trtx_cuda_engine_create_execution_context(TrtxCudaEngine *e, int32_t strategy);
+TrtxSerializationConfig *trtx_cuda_engine_create_serialization_config(TrtxCudaEngine *e);
+TrtxHostMemory *trtx_cuda_engine_serialize_with_config(
+    TrtxCudaEngine const *e, TrtxSerializationConfig *config);
+int32_t trtx_cuda_engine_is_shape_inference_io(TrtxCudaEngine const *e, char const *name);
+void trtx_cuda_engine_destroy(TrtxCudaEngine *e);
+
+/* ============================================================================
+ * IExecutionContext - https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_i_execution_context.html
+ * ============================================================================ */
+
+void trtx_execution_context_set_profiler(TrtxExecutionContext *c, void *profiler);
+void trtx_execution_context_set_debug_sync(TrtxExecutionContext *c, int32_t sync);
+int32_t trtx_execution_context_get_debug_sync(TrtxExecutionContext const *c);
+void trtx_execution_context_set_name(TrtxExecutionContext *c, char const *name);
+char const *trtx_execution_context_get_name(TrtxExecutionContext const *c);
+void trtx_execution_context_set_device_memory(TrtxExecutionContext *c, void *memory);
+void trtx_execution_context_set_device_memory_v2(TrtxExecutionContext *c, void *memory, int64_t size);
+TrtxDims trtx_execution_context_get_tensor_strides(TrtxExecutionContext const *c, char const *name);
+int32_t trtx_execution_context_get_optimization_profile(TrtxExecutionContext const *c);
+int32_t trtx_execution_context_set_input_shape(TrtxExecutionContext *c, char const *name, TrtxDims const *dims);
+TrtxDims trtx_execution_context_get_tensor_shape(TrtxExecutionContext const *c, char const *name);
+int32_t trtx_execution_context_all_input_dimensions_specified(TrtxExecutionContext const *c);
+void trtx_execution_context_set_error_recorder(TrtxExecutionContext *c, void *recorder);
+int32_t trtx_execution_context_set_optimization_profile_async(TrtxExecutionContext *c, int32_t profile_index, void *stream);
+void trtx_execution_context_set_enqueue_emits_profile(TrtxExecutionContext *c, int32_t enqueue_emits_profile);
+int32_t trtx_execution_context_get_enqueue_emits_profile(TrtxExecutionContext const *c);
+int32_t trtx_execution_context_report_to_profiler(TrtxExecutionContext const *c);
+int32_t trtx_execution_context_set_debug_listener(TrtxExecutionContext *c, void *listener);
+int32_t trtx_execution_context_set_tensor_debug_state(TrtxExecutionContext *c, char const *name, int32_t flag);
+int32_t trtx_execution_context_get_debug_state(TrtxExecutionContext const *c, char const *name);
+int32_t trtx_execution_context_set_all_tensors_debug_state(TrtxExecutionContext *c, int32_t flag);
+int32_t trtx_execution_context_set_unfused_tensors_debug_state(TrtxExecutionContext *c, int32_t flag);
+int32_t trtx_execution_context_get_unfused_tensors_debug_state(TrtxExecutionContext const *c);
+TrtxRuntimeConfig *trtx_execution_context_get_runtime_config(TrtxExecutionContext const *c);
+int32_t trtx_execution_context_set_tensor_address(TrtxExecutionContext *c, char const *name, void *data);
+void const *trtx_execution_context_get_tensor_address(TrtxExecutionContext const *c, char const *name);
+int32_t trtx_execution_context_set_output_tensor_address(TrtxExecutionContext *c, char const *name, void *data);
+int32_t trtx_execution_context_set_input_tensor_address(TrtxExecutionContext *c, char const *name, void const *data);
+void *trtx_execution_context_get_output_tensor_address(TrtxExecutionContext const *c, char const *name);
+size_t trtx_execution_context_update_device_memory_size_for_shapes(TrtxExecutionContext *c);
+int32_t trtx_execution_context_set_input_consumed_event(TrtxExecutionContext *c, void *event);
+void *trtx_execution_context_get_input_consumed_event(TrtxExecutionContext const *c);
+int64_t trtx_execution_context_get_max_output_size(TrtxExecutionContext const *c, char const *name);
+void trtx_execution_context_set_persistent_cache_limit(TrtxExecutionContext *c, size_t size);
+size_t trtx_execution_context_get_persistent_cache_limit(TrtxExecutionContext const *c);
+int32_t trtx_execution_context_set_nvtx_verbosity(TrtxExecutionContext *c, int32_t verbosity);
+int32_t trtx_execution_context_get_nvtx_verbosity(TrtxExecutionContext const *c);
+void trtx_execution_context_set_aux_streams(TrtxExecutionContext *c, void *const *aux_streams, int32_t nb_streams);
+int32_t trtx_execution_context_enqueue_v3(TrtxExecutionContext *c, void *cuda_stream);
+int32_t trtx_execution_context_set_communicator(TrtxExecutionContext *c, void *comm);
+void trtx_execution_context_destroy(TrtxExecutionContext *c);
+
+/* ============================================================================
+ * IRefitter - https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_i_refitter.html
+ *
+ * `weights` is passed by value (TrtxWeights is bit-compatible).
+ * Returns 1 on success / 0 on failure where the C++ API returns bool.
+ * ============================================================================ */
+
+int32_t trtx_refitter_set_weights(
+    TrtxRefitter *r, char const *layer_name, int32_t role, TrtxWeights weights);
+int32_t trtx_refitter_refit_cuda_engine(TrtxRefitter *r);
+void trtx_refitter_set_error_recorder(TrtxRefitter *r, void *recorder);
+void *trtx_refitter_get_error_recorder(TrtxRefitter const *r);
+int32_t trtx_refitter_set_named_weights(
+    TrtxRefitter *r, char const *name, TrtxWeights weights);
+int32_t trtx_refitter_set_named_weights_with_location(
+    TrtxRefitter *r, char const *name, TrtxWeights weights, int32_t location);
+void *trtx_refitter_get_logger(TrtxRefitter const *r);
+int32_t trtx_refitter_set_max_threads(TrtxRefitter *r, int32_t max_threads);
+int32_t trtx_refitter_get_max_threads(TrtxRefitter const *r);
+int32_t trtx_refitter_unset_named_weights(TrtxRefitter *r, char const *name);
+void trtx_refitter_set_weights_validation(TrtxRefitter *r, int32_t enabled);
+int32_t trtx_refitter_get_weights_validation(TrtxRefitter const *r);
+int32_t trtx_refitter_refit_cuda_engine_async(TrtxRefitter *r, void *cuda_stream);
+TrtxWeights trtx_refitter_get_named_weights(TrtxRefitter const *r, char const *name);
+int32_t trtx_refitter_get_weights_location(TrtxRefitter const *r, char const *name);
+TrtxWeights trtx_refitter_get_weights_prototype(TrtxRefitter const *r, char const *name);
+void trtx_refitter_destroy(TrtxRefitter *r);
+
+/* ============================================================================
+ * nvonnxparser::IParser - https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvonnxparser_1_1_i_parser.html
+ * ============================================================================ */
+
+int32_t trtx_onnx_parser_parse_from_file(
+    TrtxOnnxParser *p, char const *path, int32_t verbosity);
+void trtx_onnx_parser_destroy(TrtxOnnxParser *p);
 
 #ifdef __cplusplus
 }

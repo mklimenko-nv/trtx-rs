@@ -12,6 +12,7 @@
 
 #include <NvInfer.h>
 #include <NvInferRuntime.h>
+#include <NvOnnxParser.h>
 
 #include <cstring>
 
@@ -101,6 +102,47 @@ inline nvinfer1::INetworkDefinition *as_net(TrtxNetworkDefinition *p) {
 }
 inline nvinfer1::INetworkDefinition const *as_net(TrtxNetworkDefinition const *p) {
     return reinterpret_cast<nvinfer1::INetworkDefinition const *>(p);
+}
+inline nvinfer1::IBuilder *as_builder(TrtxBuilder *p) {
+    return reinterpret_cast<nvinfer1::IBuilder *>(p);
+}
+inline nvinfer1::IBuilderConfig *as_bcfg(TrtxBuilderConfig *p) {
+    return reinterpret_cast<nvinfer1::IBuilderConfig *>(p);
+}
+inline nvinfer1::IBuilderConfig const *as_bcfg(TrtxBuilderConfig const *p) {
+    return reinterpret_cast<nvinfer1::IBuilderConfig const *>(p);
+}
+inline nvinfer1::IRuntime *as_rt(TrtxRuntime *p) {
+    return reinterpret_cast<nvinfer1::IRuntime *>(p);
+}
+inline nvinfer1::ICudaEngine *as_engine(TrtxCudaEngine *p) {
+    return reinterpret_cast<nvinfer1::ICudaEngine *>(p);
+}
+inline nvinfer1::ICudaEngine const *as_engine(TrtxCudaEngine const *p) {
+    return reinterpret_cast<nvinfer1::ICudaEngine const *>(p);
+}
+inline nvinfer1::IExecutionContext *as_ctx(TrtxExecutionContext *p) {
+    return reinterpret_cast<nvinfer1::IExecutionContext *>(p);
+}
+inline nvinfer1::IExecutionContext const *as_ctx(TrtxExecutionContext const *p) {
+    return reinterpret_cast<nvinfer1::IExecutionContext const *>(p);
+}
+inline nvinfer1::IRefitter *as_refitter(TrtxRefitter *p) {
+    return reinterpret_cast<nvinfer1::IRefitter *>(p);
+}
+inline nvinfer1::IRefitter const *as_refitter(TrtxRefitter const *p) {
+    return reinterpret_cast<nvinfer1::IRefitter const *>(p);
+}
+inline nvonnxparser::IParser *as_parser(TrtxOnnxParser *p) {
+    return reinterpret_cast<nvonnxparser::IParser *>(p);
+}
+
+inline TrtxWeights to_trtx_weights(nvinfer1::Weights w) {
+    TrtxWeights r;
+    r.data_type = static_cast<int32_t>(w.type);
+    r.values = w.values;
+    r.count = w.count;
+    return r;
 }
 inline nvinfer1::Weights to_weights(TrtxWeights w) {
     nvinfer1::Weights r;
@@ -1183,6 +1225,551 @@ TrtxLayer *trtx_network_add_grid_sample(TrtxNetworkDefinition *net, TrtxTensor *
     if (!net || !input || !grid) return nullptr;
     return reinterpret_cast<TrtxLayer *>(as_net(net)->addGridSample(
         tensor_ref(input), tensor_ref(grid)));
+}
+
+/* -------------------------------------------------------------------------- */
+/* IBuilder                                                                   */
+/* -------------------------------------------------------------------------- */
+
+TrtxNetworkDefinition *trtx_builder_create_network_v2(TrtxBuilder *b, uint32_t flags) {
+    return b ? reinterpret_cast<TrtxNetworkDefinition *>(as_builder(b)->createNetworkV2(flags))
+             : nullptr;
+}
+TrtxBuilderConfig *trtx_builder_create_builder_config(TrtxBuilder *b) {
+    return b ? reinterpret_cast<TrtxBuilderConfig *>(as_builder(b)->createBuilderConfig())
+             : nullptr;
+}
+TrtxHostMemory *trtx_builder_build_serialized_network(
+    TrtxBuilder *b, TrtxNetworkDefinition *net, TrtxBuilderConfig *config) {
+    if (!b || !net || !config) return nullptr;
+    return reinterpret_cast<TrtxHostMemory *>(
+        as_builder(b)->buildSerializedNetwork(*as_net(net), *as_bcfg(config)));
+}
+TrtxOptimizationProfile *trtx_builder_create_optimization_profile(TrtxBuilder *b) {
+    return b ? reinterpret_cast<TrtxOptimizationProfile *>(
+                   as_builder(b)->createOptimizationProfile())
+             : nullptr;
+}
+void trtx_builder_set_error_recorder(TrtxBuilder *b, void *recorder) {
+    if (b) as_builder(b)->setErrorRecorder(static_cast<nvinfer1::IErrorRecorder *>(recorder));
+}
+void trtx_builder_destroy(TrtxBuilder *b) {
+    delete as_builder(b);
+}
+
+/* -------------------------------------------------------------------------- */
+/* IBuilderConfig                                                             */
+/* -------------------------------------------------------------------------- */
+
+void trtx_builder_config_set_progress_monitor(TrtxBuilderConfig *c, void *progress_monitor) {
+    if (c) as_bcfg(c)->setProgressMonitor(
+        static_cast<nvinfer1::IProgressMonitor *>(progress_monitor));
+}
+void trtx_builder_config_set_memory_pool_limit(TrtxBuilderConfig *c, int32_t pool, size_t size) {
+    if (c) as_bcfg(c)->setMemoryPoolLimit(static_cast<nvinfer1::MemoryPoolType>(pool), size);
+}
+size_t trtx_builder_config_get_memory_pool_limit(TrtxBuilderConfig const *c, int32_t pool) {
+    return c ? as_bcfg(c)->getMemoryPoolLimit(static_cast<nvinfer1::MemoryPoolType>(pool)) : 0;
+}
+void trtx_builder_config_set_profiling_verbosity(TrtxBuilderConfig *c, int32_t verbosity) {
+    if (c) as_bcfg(c)->setProfilingVerbosity(
+        static_cast<nvinfer1::ProfilingVerbosity>(verbosity));
+}
+int32_t trtx_builder_config_get_profiling_verbosity(TrtxBuilderConfig const *c) {
+    return c ? static_cast<int32_t>(as_bcfg(c)->getProfilingVerbosity()) : 0;
+}
+void trtx_builder_config_set_avg_timing_iterations(TrtxBuilderConfig *c, int32_t n) {
+    if (c) as_bcfg(c)->setAvgTimingIterations(n);
+}
+int32_t trtx_builder_config_get_avg_timing_iterations(TrtxBuilderConfig const *c) {
+    return c ? as_bcfg(c)->getAvgTimingIterations() : 0;
+}
+void trtx_builder_config_set_engine_capability(TrtxBuilderConfig *c, int32_t cap) {
+    if (c) as_bcfg(c)->setEngineCapability(static_cast<nvinfer1::EngineCapability>(cap));
+}
+int32_t trtx_builder_config_get_engine_capability(TrtxBuilderConfig const *c) {
+    return c ? static_cast<int32_t>(as_bcfg(c)->getEngineCapability()) : 0;
+}
+void trtx_builder_config_set_flags(TrtxBuilderConfig *c, uint32_t flags) {
+    if (c) as_bcfg(c)->setFlags(flags);
+}
+uint32_t trtx_builder_config_get_flags(TrtxBuilderConfig const *c) {
+    return c ? as_bcfg(c)->getFlags() : 0;
+}
+void trtx_builder_config_set_flag(TrtxBuilderConfig *c, int32_t flag) {
+    if (c) as_bcfg(c)->setFlag(static_cast<nvinfer1::BuilderFlag>(flag));
+}
+void trtx_builder_config_clear_flag(TrtxBuilderConfig *c, int32_t flag) {
+    if (c) as_bcfg(c)->clearFlag(static_cast<nvinfer1::BuilderFlag>(flag));
+}
+int32_t trtx_builder_config_get_flag(TrtxBuilderConfig const *c, int32_t flag) {
+    return c ? (as_bcfg(c)->getFlag(static_cast<nvinfer1::BuilderFlag>(flag)) ? 1 : 0) : 0;
+}
+void trtx_builder_config_set_dla_core(TrtxBuilderConfig *c, int32_t dla_core) {
+    if (c) as_bcfg(c)->setDLACore(dla_core);
+}
+int32_t trtx_builder_config_get_dla_core(TrtxBuilderConfig const *c) {
+    return c ? as_bcfg(c)->getDLACore() : 0;
+}
+void trtx_builder_config_set_default_device_type(TrtxBuilderConfig *c, int32_t device_type) {
+    if (c) as_bcfg(c)->setDefaultDeviceType(static_cast<nvinfer1::DeviceType>(device_type));
+}
+int32_t trtx_builder_config_get_default_device_type(TrtxBuilderConfig const *c) {
+    return c ? static_cast<int32_t>(as_bcfg(c)->getDefaultDeviceType()) : 0;
+}
+void trtx_builder_config_reset(TrtxBuilderConfig *c) {
+    if (c) as_bcfg(c)->reset();
+}
+int32_t trtx_builder_config_get_nb_optimization_profiles(TrtxBuilderConfig const *c) {
+    return c ? as_bcfg(c)->getNbOptimizationProfiles() : 0;
+}
+int32_t trtx_builder_config_add_optimization_profile(
+    TrtxBuilderConfig *c, TrtxOptimizationProfile *profile) {
+    if (!c || !profile) return -1;
+    return as_bcfg(c)->addOptimizationProfile(as(profile));
+}
+int32_t trtx_builder_config_set_tactic_sources(TrtxBuilderConfig *c, uint32_t sources) {
+    return c ? (as_bcfg(c)->setTacticSources(sources) ? 1 : 0) : 0;
+}
+uint32_t trtx_builder_config_get_tactic_sources(TrtxBuilderConfig const *c) {
+    return c ? as_bcfg(c)->getTacticSources() : 0;
+}
+void trtx_builder_config_set_preview_feature(TrtxBuilderConfig *c, int32_t feature, int32_t enable) {
+    if (c) as_bcfg(c)->setPreviewFeature(
+        static_cast<nvinfer1::PreviewFeature>(feature), enable != 0);
+}
+int32_t trtx_builder_config_get_preview_feature(TrtxBuilderConfig const *c, int32_t feature) {
+    return c ? (as_bcfg(c)->getPreviewFeature(static_cast<nvinfer1::PreviewFeature>(feature))
+                    ? 1
+                    : 0)
+             : 0;
+}
+void trtx_builder_config_set_builder_optimization_level(TrtxBuilderConfig *c, int32_t level) {
+    if (c) as_bcfg(c)->setBuilderOptimizationLevel(level);
+}
+int32_t trtx_builder_config_get_builder_optimization_level(TrtxBuilderConfig *c) {
+    return c ? as_bcfg(c)->getBuilderOptimizationLevel() : 0;
+}
+void trtx_builder_config_set_hardware_compatibility_level(TrtxBuilderConfig *c, int32_t level) {
+    if (c) as_bcfg(c)->setHardwareCompatibilityLevel(
+        static_cast<nvinfer1::HardwareCompatibilityLevel>(level));
+}
+int32_t trtx_builder_config_get_hardware_compatibility_level(TrtxBuilderConfig const *c) {
+    return c ? static_cast<int32_t>(as_bcfg(c)->getHardwareCompatibilityLevel()) : 0;
+}
+void trtx_builder_config_set_max_aux_streams(TrtxBuilderConfig *c, int32_t n) {
+    if (c) as_bcfg(c)->setMaxAuxStreams(n);
+}
+int32_t trtx_builder_config_get_max_aux_streams(TrtxBuilderConfig const *c) {
+    return c ? as_bcfg(c)->getMaxAuxStreams() : 0;
+}
+void trtx_builder_config_set_runtime_platform(TrtxBuilderConfig *c, int32_t platform) {
+    if (c) as_bcfg(c)->setRuntimePlatform(static_cast<nvinfer1::RuntimePlatform>(platform));
+}
+int32_t trtx_builder_config_get_runtime_platform(TrtxBuilderConfig const *c) {
+    return c ? static_cast<int32_t>(as_bcfg(c)->getRuntimePlatform()) : 0;
+}
+void trtx_builder_config_set_max_nb_tactics(TrtxBuilderConfig *c, int32_t n) {
+    if (c) as_bcfg(c)->setMaxNbTactics(n);
+}
+int32_t trtx_builder_config_get_max_nb_tactics(TrtxBuilderConfig const *c) {
+    return c ? as_bcfg(c)->getMaxNbTactics() : 0;
+}
+int32_t trtx_builder_config_set_tiling_optimization_level(TrtxBuilderConfig *c, int32_t level) {
+    return c ? (as_bcfg(c)->setTilingOptimizationLevel(
+                    static_cast<nvinfer1::TilingOptimizationLevel>(level))
+                    ? 1
+                    : 0)
+             : 0;
+}
+int32_t trtx_builder_config_get_tiling_optimization_level(TrtxBuilderConfig const *c) {
+    return c ? static_cast<int32_t>(as_bcfg(c)->getTilingOptimizationLevel()) : 0;
+}
+int32_t trtx_builder_config_set_l2_limit_for_tiling(TrtxBuilderConfig *c, int64_t size) {
+    return c ? (as_bcfg(c)->setL2LimitForTiling(size) ? 1 : 0) : 0;
+}
+int64_t trtx_builder_config_get_l2_limit_for_tiling(TrtxBuilderConfig const *c) {
+    return c ? as_bcfg(c)->getL2LimitForTiling() : 0;
+}
+/* The ComputeCapability methods only exist in RTX TRT; the Rust wrapper
+ * gates the Rust-side methods with #[cfg(not(feature = "enterprise"))], so
+ * we always compile the bodies here. */
+int32_t trtx_builder_config_set_nb_compute_capabilities(TrtxBuilderConfig *c, int32_t n) {
+    return c ? (as_bcfg(c)->setNbComputeCapabilities(n) ? 1 : 0) : 0;
+}
+int32_t trtx_builder_config_get_nb_compute_capabilities(TrtxBuilderConfig const *c) {
+    return c ? as_bcfg(c)->getNbComputeCapabilities() : 0;
+}
+int32_t trtx_builder_config_set_compute_capability(TrtxBuilderConfig *c, int32_t cc, int32_t index) {
+    return c ? (as_bcfg(c)->setComputeCapability(
+                    static_cast<nvinfer1::ComputeCapability>(cc), index)
+                    ? 1
+                    : 0)
+             : 0;
+}
+int32_t trtx_builder_config_get_compute_capability(TrtxBuilderConfig const *c, int32_t index) {
+    return c ? static_cast<int32_t>(as_bcfg(c)->getComputeCapability(index)) : 0;
+}
+void trtx_builder_config_destroy(TrtxBuilderConfig *c) {
+    delete as_bcfg(c);
+}
+
+/* -------------------------------------------------------------------------- */
+/* IRuntime                                                                   */
+/* -------------------------------------------------------------------------- */
+
+TrtxCudaEngine *trtx_runtime_deserialize_cuda_engine(
+    TrtxRuntime *r, void const *blob, size_t blob_size) {
+    if (!r || !blob || blob_size == 0) return nullptr;
+    return reinterpret_cast<TrtxCudaEngine *>(
+        as_rt(r)->deserializeCudaEngine(blob, blob_size));
+}
+
+void trtx_runtime_destroy(TrtxRuntime *r) {
+    delete as_rt(r);
+}
+
+/* -------------------------------------------------------------------------- */
+/* ICudaEngine                                                                */
+/* -------------------------------------------------------------------------- */
+
+char const *trtx_cuda_engine_get_name(TrtxCudaEngine const *e) {
+    return e ? as_engine(e)->getName() : nullptr;
+}
+int32_t trtx_cuda_engine_get_nb_io_tensors(TrtxCudaEngine const *e) {
+    return e ? as_engine(e)->getNbIOTensors() : 0;
+}
+char const *trtx_cuda_engine_get_io_tensor_name(TrtxCudaEngine const *e, int32_t index) {
+    return e ? as_engine(e)->getIOTensorName(index) : nullptr;
+}
+TrtxDims trtx_cuda_engine_get_tensor_shape(TrtxCudaEngine const *e, char const *name) {
+    if (!e || !name) return TrtxDims{};
+    return to_trtx_dims(as_engine(e)->getTensorShape(name));
+}
+int32_t trtx_cuda_engine_get_tensor_data_type(TrtxCudaEngine const *e, char const *name) {
+    if (!e || !name) return 0;
+    return static_cast<int32_t>(as_engine(e)->getTensorDataType(name));
+}
+int32_t trtx_cuda_engine_get_nb_layers(TrtxCudaEngine const *e) {
+    return e ? as_engine(e)->getNbLayers() : 0;
+}
+int32_t trtx_cuda_engine_get_nb_optimization_profiles(TrtxCudaEngine const *e) {
+    return e ? as_engine(e)->getNbOptimizationProfiles() : 0;
+}
+int32_t trtx_cuda_engine_get_nb_aux_streams(TrtxCudaEngine const *e) {
+    return e ? as_engine(e)->getNbAuxStreams() : 0;
+}
+int32_t trtx_cuda_engine_get_tensor_io_mode(TrtxCudaEngine const *e, char const *name) {
+    if (!e || !name) return 0;
+    return static_cast<int32_t>(as_engine(e)->getTensorIOMode(name));
+}
+int32_t trtx_cuda_engine_get_tensor_location(TrtxCudaEngine const *e, char const *name) {
+    if (!e || !name) return 0;
+    return static_cast<int32_t>(as_engine(e)->getTensorLocation(name));
+}
+int32_t trtx_cuda_engine_get_tensor_format(TrtxCudaEngine const *e, char const *name) {
+    if (!e || !name) return 0;
+    return static_cast<int32_t>(as_engine(e)->getTensorFormat(name));
+}
+int32_t trtx_cuda_engine_get_tensor_format_for_profile(
+    TrtxCudaEngine const *e, char const *name, int32_t profile_index) {
+    if (!e || !name) return 0;
+    return static_cast<int32_t>(as_engine(e)->getTensorFormat(name, profile_index));
+}
+char const *trtx_cuda_engine_get_tensor_format_desc(TrtxCudaEngine const *e, char const *name) {
+    return (e && name) ? as_engine(e)->getTensorFormatDesc(name) : nullptr;
+}
+char const *trtx_cuda_engine_get_tensor_format_desc_for_profile(
+    TrtxCudaEngine const *e, char const *name, int32_t profile_index) {
+    return (e && name) ? as_engine(e)->getTensorFormatDesc(name, profile_index) : nullptr;
+}
+int32_t trtx_cuda_engine_get_tensor_vectorized_dim(TrtxCudaEngine const *e, char const *name) {
+    return (e && name) ? as_engine(e)->getTensorVectorizedDim(name) : 0;
+}
+int32_t trtx_cuda_engine_get_tensor_vectorized_dim_for_profile(
+    TrtxCudaEngine const *e, char const *name, int32_t profile_index) {
+    return (e && name) ? as_engine(e)->getTensorVectorizedDim(name, profile_index) : 0;
+}
+int32_t trtx_cuda_engine_get_tensor_bytes_per_component(TrtxCudaEngine const *e, char const *name) {
+    return (e && name) ? as_engine(e)->getTensorBytesPerComponent(name) : 0;
+}
+int32_t trtx_cuda_engine_get_tensor_bytes_per_component_for_profile(
+    TrtxCudaEngine const *e, char const *name, int32_t profile_index) {
+    return (e && name) ? as_engine(e)->getTensorBytesPerComponent(name, profile_index) : 0;
+}
+int32_t trtx_cuda_engine_get_tensor_components_per_element(TrtxCudaEngine const *e, char const *name) {
+    return (e && name) ? as_engine(e)->getTensorComponentsPerElement(name) : 0;
+}
+int32_t trtx_cuda_engine_get_tensor_components_per_element_for_profile(
+    TrtxCudaEngine const *e, char const *name, int32_t profile_index) {
+    return (e && name) ? as_engine(e)->getTensorComponentsPerElement(name, profile_index) : 0;
+}
+TrtxEngineInspector *trtx_cuda_engine_create_engine_inspector(TrtxCudaEngine *e) {
+    return e ? reinterpret_cast<TrtxEngineInspector *>(as_engine(e)->createEngineInspector())
+             : nullptr;
+}
+TrtxExecutionContext *trtx_cuda_engine_create_execution_context(TrtxCudaEngine *e, int32_t strategy) {
+    if (!e) return nullptr;
+    return reinterpret_cast<TrtxExecutionContext *>(as_engine(e)->createExecutionContext(
+        static_cast<nvinfer1::ExecutionContextAllocationStrategy>(strategy)));
+}
+TrtxSerializationConfig *trtx_cuda_engine_create_serialization_config(TrtxCudaEngine *e) {
+    return e ? reinterpret_cast<TrtxSerializationConfig *>(as_engine(e)->createSerializationConfig())
+             : nullptr;
+}
+TrtxHostMemory *trtx_cuda_engine_serialize_with_config(
+    TrtxCudaEngine const *e, TrtxSerializationConfig *config) {
+    if (!e || !config) return nullptr;
+    return reinterpret_cast<TrtxHostMemory *>(
+        as_engine(e)->serializeWithConfig(*as(config)));
+}
+int32_t trtx_cuda_engine_is_shape_inference_io(TrtxCudaEngine const *e, char const *name) {
+    return (e && name) ? (as_engine(e)->isShapeInferenceIO(name) ? 1 : 0) : 0;
+}
+void trtx_cuda_engine_destroy(TrtxCudaEngine *e) {
+    delete as_engine(e);
+}
+
+/* -------------------------------------------------------------------------- */
+/* IExecutionContext                                                          */
+/* -------------------------------------------------------------------------- */
+
+void trtx_execution_context_set_profiler(TrtxExecutionContext *c, void *profiler) {
+    if (c) as_ctx(c)->setProfiler(static_cast<nvinfer1::IProfiler *>(profiler));
+}
+void trtx_execution_context_set_debug_sync(TrtxExecutionContext *c, int32_t sync) {
+    if (c) as_ctx(c)->setDebugSync(sync != 0);
+}
+int32_t trtx_execution_context_get_debug_sync(TrtxExecutionContext const *c) {
+    return c ? (as_ctx(c)->getDebugSync() ? 1 : 0) : 0;
+}
+void trtx_execution_context_set_name(TrtxExecutionContext *c, char const *name) {
+    if (c && name) as_ctx(c)->setName(name);
+}
+char const *trtx_execution_context_get_name(TrtxExecutionContext const *c) {
+    return c ? as_ctx(c)->getName() : nullptr;
+}
+void trtx_execution_context_set_device_memory(TrtxExecutionContext *c, void *memory) {
+    if (c) as_ctx(c)->setDeviceMemory(memory);
+}
+void trtx_execution_context_set_device_memory_v2(TrtxExecutionContext *c, void *memory, int64_t size) {
+    if (c) as_ctx(c)->setDeviceMemoryV2(memory, size);
+}
+TrtxDims trtx_execution_context_get_tensor_strides(TrtxExecutionContext const *c, char const *name) {
+    if (!c || !name) return TrtxDims{};
+    return to_trtx_dims(as_ctx(c)->getTensorStrides(name));
+}
+int32_t trtx_execution_context_get_optimization_profile(TrtxExecutionContext const *c) {
+    return c ? as_ctx(c)->getOptimizationProfile() : 0;
+}
+int32_t trtx_execution_context_set_input_shape(TrtxExecutionContext *c, char const *name, TrtxDims const *dims) {
+    if (!c || !name || !dims) return 0;
+    return as_ctx(c)->setInputShape(name, *as_dims(dims)) ? 1 : 0;
+}
+TrtxDims trtx_execution_context_get_tensor_shape(TrtxExecutionContext const *c, char const *name) {
+    if (!c || !name) return TrtxDims{};
+    return to_trtx_dims(as_ctx(c)->getTensorShape(name));
+}
+int32_t trtx_execution_context_all_input_dimensions_specified(TrtxExecutionContext const *c) {
+    return c ? (as_ctx(c)->allInputDimensionsSpecified() ? 1 : 0) : 0;
+}
+void trtx_execution_context_set_error_recorder(TrtxExecutionContext *c, void *recorder) {
+    if (c) as_ctx(c)->setErrorRecorder(static_cast<nvinfer1::IErrorRecorder *>(recorder));
+}
+int32_t trtx_execution_context_set_optimization_profile_async(TrtxExecutionContext *c, int32_t profile_index, void *stream) {
+    if (!c) return 0;
+    return as_ctx(c)->setOptimizationProfileAsync(
+               profile_index, static_cast<cudaStream_t>(stream))
+               ? 1 : 0;
+}
+void trtx_execution_context_set_enqueue_emits_profile(TrtxExecutionContext *c, int32_t enqueue_emits_profile) {
+    if (c) as_ctx(c)->setEnqueueEmitsProfile(enqueue_emits_profile != 0);
+}
+int32_t trtx_execution_context_get_enqueue_emits_profile(TrtxExecutionContext const *c) {
+    return c ? (as_ctx(c)->getEnqueueEmitsProfile() ? 1 : 0) : 0;
+}
+int32_t trtx_execution_context_report_to_profiler(TrtxExecutionContext const *c) {
+    return c ? (as_ctx(c)->reportToProfiler() ? 1 : 0) : 0;
+}
+int32_t trtx_execution_context_set_debug_listener(TrtxExecutionContext *c, void *listener) {
+    if (!c) return 0;
+    return as_ctx(c)->setDebugListener(static_cast<nvinfer1::IDebugListener *>(listener)) ? 1 : 0;
+}
+int32_t trtx_execution_context_set_tensor_debug_state(TrtxExecutionContext *c, char const *name, int32_t flag) {
+    if (!c || !name) return 0;
+    return as_ctx(c)->setTensorDebugState(name, flag != 0) ? 1 : 0;
+}
+int32_t trtx_execution_context_get_debug_state(TrtxExecutionContext const *c, char const *name) {
+    return (c && name) ? (as_ctx(c)->getDebugState(name) ? 1 : 0) : 0;
+}
+int32_t trtx_execution_context_set_all_tensors_debug_state(TrtxExecutionContext *c, int32_t flag) {
+    return c ? (as_ctx(c)->setAllTensorsDebugState(flag != 0) ? 1 : 0) : 0;
+}
+int32_t trtx_execution_context_set_unfused_tensors_debug_state(TrtxExecutionContext *c, int32_t flag) {
+    return c ? (as_ctx(c)->setUnfusedTensorsDebugState(flag != 0) ? 1 : 0) : 0;
+}
+int32_t trtx_execution_context_get_unfused_tensors_debug_state(TrtxExecutionContext const *c) {
+    return c ? (as_ctx(c)->getUnfusedTensorsDebugState() ? 1 : 0) : 0;
+}
+TrtxRuntimeConfig *trtx_execution_context_get_runtime_config(TrtxExecutionContext const *c) {
+    return c ? reinterpret_cast<TrtxRuntimeConfig *>(as_ctx(c)->getRuntimeConfig()) : nullptr;
+}
+int32_t trtx_execution_context_set_tensor_address(TrtxExecutionContext *c, char const *name, void *data) {
+    if (!c || !name) return 0;
+    return as_ctx(c)->setTensorAddress(name, data) ? 1 : 0;
+}
+void const *trtx_execution_context_get_tensor_address(TrtxExecutionContext const *c, char const *name) {
+    return (c && name) ? as_ctx(c)->getTensorAddress(name) : nullptr;
+}
+int32_t trtx_execution_context_set_output_tensor_address(TrtxExecutionContext *c, char const *name, void *data) {
+    if (!c || !name) return 0;
+    return as_ctx(c)->setOutputTensorAddress(name, data) ? 1 : 0;
+}
+int32_t trtx_execution_context_set_input_tensor_address(TrtxExecutionContext *c, char const *name, void const *data) {
+    if (!c || !name) return 0;
+    return as_ctx(c)->setInputTensorAddress(name, data) ? 1 : 0;
+}
+void *trtx_execution_context_get_output_tensor_address(TrtxExecutionContext const *c, char const *name) {
+    return (c && name) ? as_ctx(c)->getOutputTensorAddress(name) : nullptr;
+}
+size_t trtx_execution_context_update_device_memory_size_for_shapes(TrtxExecutionContext *c) {
+    return c ? as_ctx(c)->updateDeviceMemorySizeForShapes() : 0;
+}
+int32_t trtx_execution_context_set_input_consumed_event(TrtxExecutionContext *c, void *event) {
+    if (!c) return 0;
+    return as_ctx(c)->setInputConsumedEvent(static_cast<cudaEvent_t>(event)) ? 1 : 0;
+}
+void *trtx_execution_context_get_input_consumed_event(TrtxExecutionContext const *c) {
+    return c ? as_ctx(c)->getInputConsumedEvent() : nullptr;
+}
+int64_t trtx_execution_context_get_max_output_size(TrtxExecutionContext const *c, char const *name) {
+    return (c && name) ? as_ctx(c)->getMaxOutputSize(name) : 0;
+}
+void trtx_execution_context_set_persistent_cache_limit(TrtxExecutionContext *c, size_t size) {
+    if (c) as_ctx(c)->setPersistentCacheLimit(size);
+}
+size_t trtx_execution_context_get_persistent_cache_limit(TrtxExecutionContext const *c) {
+    return c ? as_ctx(c)->getPersistentCacheLimit() : 0;
+}
+int32_t trtx_execution_context_set_nvtx_verbosity(TrtxExecutionContext *c, int32_t verbosity) {
+    if (!c) return 0;
+    return as_ctx(c)->setNvtxVerbosity(
+               static_cast<nvinfer1::ProfilingVerbosity>(verbosity))
+               ? 1 : 0;
+}
+int32_t trtx_execution_context_get_nvtx_verbosity(TrtxExecutionContext const *c) {
+    return c ? static_cast<int32_t>(as_ctx(c)->getNvtxVerbosity()) : 0;
+}
+void trtx_execution_context_set_aux_streams(TrtxExecutionContext *c, void *const *aux_streams, int32_t nb_streams) {
+    if (c && aux_streams && nb_streams > 0)
+        as_ctx(c)->setAuxStreams(
+            const_cast<cudaStream_t *>(reinterpret_cast<cudaStream_t const *>(aux_streams)),
+            nb_streams);
+}
+int32_t trtx_execution_context_enqueue_v3(TrtxExecutionContext *c, void *cuda_stream) {
+    if (!c) return 0;
+    return as_ctx(c)->enqueueV3(static_cast<cudaStream_t>(cuda_stream)) ? 1 : 0;
+}
+int32_t trtx_execution_context_set_communicator(TrtxExecutionContext *c, void *comm) {
+#ifdef NV_TENSORRT_RTX
+    if (!c) return 0;
+    return as_ctx(c)->setCommunicator(comm) ? 1 : 0;
+#else
+    (void)c; (void)comm;
+    return 0;
+#endif
+}
+void trtx_execution_context_destroy(TrtxExecutionContext *c) {
+    delete as_ctx(c);
+}
+
+/* -------------------------------------------------------------------------- */
+/* IRefitter                                                                  */
+/* -------------------------------------------------------------------------- */
+
+int32_t trtx_refitter_set_weights(
+    TrtxRefitter *r, char const *layer_name, int32_t role, TrtxWeights weights) {
+    if (!r || !layer_name) return 0;
+    return as_refitter(r)->setWeights(
+               layer_name, static_cast<nvinfer1::WeightsRole>(role),
+               to_weights(weights))
+               ? 1 : 0;
+}
+int32_t trtx_refitter_refit_cuda_engine(TrtxRefitter *r) {
+    return r ? (as_refitter(r)->refitCudaEngine() ? 1 : 0) : 0;
+}
+void trtx_refitter_set_error_recorder(TrtxRefitter *r, void *recorder) {
+    if (r) as_refitter(r)->setErrorRecorder(
+        static_cast<nvinfer1::IErrorRecorder *>(recorder));
+}
+void *trtx_refitter_get_error_recorder(TrtxRefitter const *r) {
+    return r ? as_refitter(r)->getErrorRecorder() : nullptr;
+}
+int32_t trtx_refitter_set_named_weights(
+    TrtxRefitter *r, char const *name, TrtxWeights weights) {
+    if (!r || !name) return 0;
+    return as_refitter(r)->setNamedWeights(name, to_weights(weights)) ? 1 : 0;
+}
+int32_t trtx_refitter_set_named_weights_with_location(
+    TrtxRefitter *r, char const *name, TrtxWeights weights, int32_t location) {
+    if (!r || !name) return 0;
+    return as_refitter(r)->setNamedWeights(
+               name, to_weights(weights),
+               static_cast<nvinfer1::TensorLocation>(location))
+               ? 1 : 0;
+}
+void *trtx_refitter_get_logger(TrtxRefitter const *r) {
+    return r ? as_refitter(r)->getLogger() : nullptr;
+}
+int32_t trtx_refitter_set_max_threads(TrtxRefitter *r, int32_t max_threads) {
+    return r ? (as_refitter(r)->setMaxThreads(max_threads) ? 1 : 0) : 0;
+}
+int32_t trtx_refitter_get_max_threads(TrtxRefitter const *r) {
+    return r ? as_refitter(r)->getMaxThreads() : 0;
+}
+int32_t trtx_refitter_unset_named_weights(TrtxRefitter *r, char const *name) {
+    if (!r || !name) return 0;
+    return as_refitter(r)->unsetNamedWeights(name) ? 1 : 0;
+}
+void trtx_refitter_set_weights_validation(TrtxRefitter *r, int32_t enabled) {
+    if (r) as_refitter(r)->setWeightsValidation(enabled != 0);
+}
+int32_t trtx_refitter_get_weights_validation(TrtxRefitter const *r) {
+    return r ? (as_refitter(r)->getWeightsValidation() ? 1 : 0) : 0;
+}
+int32_t trtx_refitter_refit_cuda_engine_async(TrtxRefitter *r, void *cuda_stream) {
+    if (!r) return 0;
+    return as_refitter(r)->refitCudaEngineAsync(static_cast<cudaStream_t>(cuda_stream)) ? 1 : 0;
+}
+TrtxWeights trtx_refitter_get_named_weights(TrtxRefitter const *r, char const *name) {
+    TrtxWeights w{0, nullptr, 0};
+    if (r && name) return to_trtx_weights(as_refitter(r)->getNamedWeights(name));
+    return w;
+}
+int32_t trtx_refitter_get_weights_location(TrtxRefitter const *r, char const *name) {
+    if (!r || !name) return 0;
+    return static_cast<int32_t>(as_refitter(r)->getWeightsLocation(name));
+}
+TrtxWeights trtx_refitter_get_weights_prototype(TrtxRefitter const *r, char const *name) {
+    TrtxWeights w{0, nullptr, 0};
+    if (r && name) return to_trtx_weights(as_refitter(r)->getWeightsPrototype(name));
+    return w;
+}
+void trtx_refitter_destroy(TrtxRefitter *r) {
+    delete as_refitter(r);
+}
+
+/* -------------------------------------------------------------------------- */
+/* nvonnxparser::IParser                                                      */
+/* -------------------------------------------------------------------------- */
+
+int32_t trtx_onnx_parser_parse_from_file(
+    TrtxOnnxParser *p, char const *path, int32_t verbosity) {
+    if (!p || !path) return 0;
+    return as_parser(p)->parseFromFile(path, verbosity) ? 1 : 0;
+}
+void trtx_onnx_parser_destroy(TrtxOnnxParser *p) {
+    delete as_parser(p);
 }
 
 } // extern "C"

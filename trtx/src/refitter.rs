@@ -12,8 +12,9 @@ use crate::{
     error::{Error, Result},
     CudaEngine, Logger,
 };
-use autocxx::cxx::UniquePtr;
-use trtx_sys::{nvinfer1, DataType};
+use trtx_sys::nvinfer1;
+use trtx_sys::shim::{self as shim, TrtxRefitter, TrtxWeights};
+use trtx_sys::DataType;
 
 /// View compatible with [`trtx_sys::nvinfer1::Weights`]; C++ [`nvinfer1::Weights`](https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_weights.html).
 pub struct Weights<'data, T> {
@@ -22,18 +23,40 @@ pub struct Weights<'data, T> {
 }
 
 impl<T> Weights<'_, T> {
-    fn as_raw(&self) -> nvinfer1::Weights {
-        nvinfer1::Weights {
-            type_: self.data_type.into(),
+    fn as_trtx(&self) -> TrtxWeights {
+        TrtxWeights {
+            data_type: self.data_type as i32,
             values: self.data.as_ptr() as *const std::ffi::c_void,
             count: (size_of_val(self.data) * 8 / self.data_type.size_bits()) as i64,
         }
     }
 }
 
+fn trtx_to_weights(w: TrtxWeights) -> nvinfer1::Weights {
+    nvinfer1::Weights {
+        type_: unsafe { std::mem::transmute::<i32, nvinfer1::DataType>(w.data_type) },
+        values: w.values,
+        count: w.count,
+    }
+}
+
+/// Owns a [`TrtxRefitter`] and frees it on drop. Non-generic wrapper keeps
+/// dropck from constraining the outer [`Refitter`]'s lifetimes (so callers can
+/// keep holding `Weights<'engine, _>` borrows alongside a live refitter).
+struct RefitterHandle(*mut TrtxRefitter);
+
+impl Drop for RefitterHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { shim::trtx_refitter_destroy(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
 /// [`trtx_sys::nvinfer1::IRefitter`] — C++ [`nvinfer1::IRefitter`](https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_i_refitter.html).
 pub struct Refitter<'logger, 'engine> {
-    inner: UniquePtr<nvinfer1::IRefitter>,
+    inner: RefitterHandle,
     error_recorder: Option<Pin<Box<ErrorRecorder>>>,
     _logger: PhantomData<&'logger Logger>,
     _engine: PhantomData<&'engine CudaEngine<'engine>>,
@@ -51,7 +74,7 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
         #[cfg(not(feature = "mock_runtime"))]
         {
             let logger_ptr = logger.as_logger_ptr();
-            let engine_ptr = cuda_engine.inner.as_mut_ptr() as *mut std::ffi::c_void;
+            let engine_ptr = cuda_engine.inner as *mut std::ffi::c_void;
             let refitter = {
                 #[cfg(feature = "link_tensorrt_rtx")]
                 unsafe {
@@ -82,7 +105,7 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
                 return Err(Error::Runtime("Failed to create refitter".to_string()));
             }
             Ok(Self {
-                inner: unsafe { UniquePtr::from_raw(refitter) },
+                inner: RefitterHandle(refitter as *mut TrtxRefitter),
                 error_recorder: None,
                 _engine: Default::default(),
                 _logger: Default::default(),
@@ -90,7 +113,7 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
         }
         #[cfg(feature = "mock_runtime")]
         Ok(Refitter {
-            inner: UniquePtr::null(),
+            inner: RefitterHandle(std::ptr::null_mut()),
             error_recorder: None,
             _engine: Default::default(),
             _logger: Default::default(),
@@ -105,11 +128,15 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
         weights: Weights<'engine, T>,
     ) -> Result<()> {
         let name_cstr = CString::new(layer_name)?;
-        if unsafe {
-            self.inner
-                .pin_mut()
-                .setWeights(name_cstr.as_ptr(), role, weights.as_raw())
-        } {
+        let ok = unsafe {
+            shim::trtx_refitter_set_weights(
+                self.inner.0,
+                name_cstr.as_ptr(),
+                role as i32,
+                weights.as_trtx(),
+            )
+        };
+        if ok != 0 {
             Ok(())
         } else {
             Err(Error::Runtime(
@@ -118,9 +145,9 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
         }
     }
 
-    /// Refit the associated engine. Returns an error if validation fails or there are missing weights.
+    /// Refit the associated engine.
     pub fn refit_cuda_engine(&mut self) -> Result<()> {
-        if self.inner.pin_mut().refitCudaEngine() {
+        if unsafe { shim::trtx_refitter_refit_cuda_engine(self.inner.0) } != 0 {
             Ok(())
         } else {
             Err(Error::Runtime(
@@ -129,12 +156,12 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
         }
     }
 
-    /// Get descriptions of missing weights (layer name + role). Call with a size to limit results.
+    /// Get descriptions of missing weights (layer name + role).
     pub fn missing(&self, max_count: i32) -> Result<Vec<(String, nvinfer1::WeightsRole)>> {
         let n = max_count.max(0) as usize;
         let mut layer_names: Vec<*const std::ffi::c_char> = vec![std::ptr::null(); n];
         let mut roles: Vec<i32> = vec![0; n];
-        let refitter_ptr = self.refitter_ptr();
+        let refitter_ptr = self.inner.0 as *mut std::ffi::c_void;
         let count = unsafe {
             trtx_sys::trtx_refitter_get_missing(
                 refitter_ptr,
@@ -162,12 +189,12 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
         self.missing(max_count)
     }
 
-    /// Get descriptions of all weights that could be refit (layer name + role).
+    /// Get descriptions of all weights that could be refit.
     pub fn all(&self, max_count: i32) -> Result<Vec<(String, nvinfer1::WeightsRole)>> {
         let n = max_count.max(0) as usize;
         let mut layer_names: Vec<*const std::ffi::c_char> = vec![std::ptr::null(); n];
         let mut roles: Vec<i32> = vec![0; n];
-        let refitter_ptr = self.refitter_ptr();
+        let refitter_ptr = self.inner.0 as *mut std::ffi::c_void;
         let count = unsafe {
             trtx_sys::trtx_refitter_get_all(
                 refitter_ptr,
@@ -196,15 +223,9 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
     }
 
     /// See [nvinfer1::IRefitter::setErrorRecorder]
-    ///
-    /// The Rust bindings only allow setting the error recorder once
     pub fn set_error_recorder(&mut self, error_recorder: Box<dyn RecordError>) -> Result<()> {
         let error_recorder = ErrorRecorder::new(error_recorder)?;
         if self.error_recorder.is_some() {
-            // would need to make sure that we don't destroy a monitor still in use
-            // could offer this as an unsafe method for users who only set this when there is no
-            // build process active. Or we only accept a ref to progress monitor and force user
-            // via lifetimes to keep this alive for builder config lifetime
             panic!("Setting a progress monitor more than once not supported at the moment");
         }
         self.error_recorder = Some(error_recorder);
@@ -215,14 +236,14 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
             .as_trt_error_recorder();
         #[cfg(not(feature = "mock_runtime"))]
         unsafe {
-            self.inner.pin_mut().setErrorRecorder(rec)
+            shim::trtx_refitter_set_error_recorder(self.inner.0, rec as *mut std::ffi::c_void)
         };
         Ok(())
     }
 
-    /// Get the assigned error recorder, or null if none.
     pub fn error_recorder(&self) -> *mut nvinfer1::IErrorRecorder {
-        self.inner.getErrorRecorder()
+        let p = unsafe { shim::trtx_refitter_get_error_recorder(self.inner.0) };
+        p as *mut nvinfer1::IErrorRecorder
     }
 
     #[deprecated = "use error_recorder instead"]
@@ -237,11 +258,10 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
         weights: &Weights<'engine, T>,
     ) -> Result<()> {
         let name_cstr = CString::new(name)?;
-        if unsafe {
-            self.inner
-                .pin_mut()
-                .setNamedWeights(name_cstr.as_ptr(), weights.as_raw())
-        } {
+        let ok = unsafe {
+            shim::trtx_refitter_set_named_weights(self.inner.0, name_cstr.as_ptr(), weights.as_trtx())
+        };
+        if ok != 0 {
             Ok(())
         } else {
             Err(Error::Runtime(
@@ -256,7 +276,7 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
         let mut names: Vec<*const std::ffi::c_char> = vec![std::ptr::null(); n];
         let count = unsafe {
             trtx_sys::trtx_refitter_get_missing_weights(
-                self.refitter_ptr(),
+                self.inner.0 as *mut std::ffi::c_void,
                 n as i32,
                 names.as_mut_ptr(),
             )
@@ -282,7 +302,7 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
         let mut names: Vec<*const std::ffi::c_char> = vec![std::ptr::null(); n];
         let count = unsafe {
             trtx_sys::trtx_refitter_get_all_weights(
-                self.refitter_ptr(),
+                self.inner.0 as *mut std::ffi::c_void,
                 n as i32,
                 names.as_mut_ptr(),
             )
@@ -302,14 +322,10 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
         self.all_weights(max_count)
     }
 
-    /// Raw pointer to the underlying IRefitter (for C wrappers). Caller must not use after Refitter is dropped.
-    fn refitter_ptr(&self) -> *mut std::ffi::c_void {
-        self.inner.as_ptr() as *mut std::ffi::c_void
-    }
-
-    /// Get the logger with which the refitter was created. Returns raw pointer.
+    /// Get the logger with which the refitter was created.
     pub fn logger(&self) -> *mut nvinfer1::ILogger {
-        self.inner.getLogger()
+        let p = unsafe { shim::trtx_refitter_get_logger(self.inner.0) };
+        p as *mut nvinfer1::ILogger
     }
 
     #[deprecated = "use logger instead"]
@@ -319,7 +335,8 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
 
     /// Set the maximum number of threads used by the refitter.
     pub fn set_max_threads(&mut self, max_threads: i32) -> Result<()> {
-        if self.inner.pin_mut().setMaxThreads(max_threads) {
+        let ok = unsafe { shim::trtx_refitter_set_max_threads(self.inner.0, max_threads) };
+        if ok != 0 {
             Ok(())
         } else {
             Err(Error::InvalidArgument("setMaxThreads failed".to_string()))
@@ -328,7 +345,7 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
 
     /// Get the maximum number of threads that can be used by the refitter.
     pub fn max_threads(&self) -> i32 {
-        self.inner.getMaxThreads()
+        unsafe { shim::trtx_refitter_get_max_threads(self.inner.0) }
     }
 
     #[deprecated = "use max_threads instead"]
@@ -340,7 +357,6 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
     ///
     /// # Safety
     /// data of weights must by a valid pointer with correct size and alignment for the data type
-    /// the pointer must correspond to location and must be valid while being used by TensorRT
     pub unsafe fn set_named_weights_with_location(
         &mut self,
         name: &str,
@@ -348,11 +364,18 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
         location: nvinfer1::TensorLocation,
     ) -> Result<()> {
         let name_cstr = CString::new(name)?;
-        if unsafe {
-            self.inner
-                .pin_mut()
-                .setNamedWeights1(name_cstr.as_ptr(), weights, location)
-        } {
+        // SAFETY: nvinfer1::Weights is bit-identical to TrtxWeights (static_assert
+        // in trtx_shim.cpp). Copy raw bytes to avoid moving out of !Copy DataType.
+        let td: TrtxWeights = unsafe { std::mem::transmute(weights) };
+        let ok = unsafe {
+            shim::trtx_refitter_set_named_weights_with_location(
+                self.inner.0,
+                name_cstr.as_ptr(),
+                td,
+                location as i32,
+            )
+        };
+        if ok != 0 {
             Ok(())
         } else {
             Err(Error::Runtime(
@@ -364,7 +387,8 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
     /// Get weights currently associated with the given name.
     pub fn named_weights(&self, weights_name: &str) -> nvinfer1::Weights {
         let name_cstr = CString::new(weights_name).expect("name contains null");
-        unsafe { self.inner.getNamedWeights(name_cstr.as_ptr()) }
+        let td = unsafe { shim::trtx_refitter_get_named_weights(self.inner.0, name_cstr.as_ptr()) };
+        trtx_to_weights(td)
     }
 
     #[deprecated = "use named_weights instead"]
@@ -375,7 +399,8 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
     /// Get the location for weights associated with the given name.
     pub fn weights_location(&self, weights_name: &str) -> nvinfer1::TensorLocation {
         let name_cstr = CString::new(weights_name).expect("name contains null");
-        unsafe { self.inner.getWeightsLocation(name_cstr.as_ptr()) }
+        let raw = unsafe { shim::trtx_refitter_get_weights_location(self.inner.0, name_cstr.as_ptr()) };
+        unsafe { std::mem::transmute::<i32, nvinfer1::TensorLocation>(raw) }
     }
 
     #[deprecated = "use weights_location instead"]
@@ -383,22 +408,22 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
         self.weights_location(weights_name)
     }
 
-    /// Unset weights for the given name. Returns false if they were never set.
+    /// Unset weights for the given name.
     pub fn unset_named_weights(&mut self, weights_name: &str) -> bool {
         let name_cstr = CString::new(weights_name).expect("name contains null");
-        unsafe { self.inner.pin_mut().unsetNamedWeights(name_cstr.as_ptr()) }
+        unsafe { shim::trtx_refitter_unset_named_weights(self.inner.0, name_cstr.as_ptr()) != 0 }
     }
 
     /// Set whether to validate weights during refitting (default true).
     pub fn set_weights_validation(&mut self, weights_validation: bool) {
-        self.inner
-            .pin_mut()
-            .setWeightsValidation(weights_validation);
+        unsafe {
+            shim::trtx_refitter_set_weights_validation(self.inner.0, weights_validation as i32)
+        };
     }
 
-    /// Get whether weights validation is enabled during refitting.
+    /// Get whether weights validation is enabled.
     pub fn weights_validation(&self) -> bool {
-        self.inner.getWeightsValidation()
+        unsafe { shim::trtx_refitter_get_weights_validation(self.inner.0) != 0 }
     }
 
     #[deprecated = "use weights_validation instead"]
@@ -415,11 +440,7 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
         &mut self,
         cuda_stream: *mut std::ffi::c_void,
     ) -> Result<()> {
-        if self
-            .inner
-            .pin_mut()
-            .refitCudaEngineAsync(cuda_stream as *mut _)
-        {
+        if shim::trtx_refitter_refit_cuda_engine_async(self.inner.0, cuda_stream) != 0 {
             Ok(())
         } else {
             Err(Error::Runtime(
@@ -428,10 +449,11 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
         }
     }
 
-    /// Get the weights prototype (type and count) for the given name. Values pointer is null.
+    /// Get the weights prototype (type and count) for the given name.
     pub fn weights_prototype(&self, weights_name: &str) -> nvinfer1::Weights {
         let name_cstr = CString::new(weights_name).expect("name contains null");
-        unsafe { self.inner.getWeightsPrototype(name_cstr.as_ptr()) }
+        let td = unsafe { shim::trtx_refitter_get_weights_prototype(self.inner.0, name_cstr.as_ptr()) };
+        trtx_to_weights(td)
     }
 
     #[deprecated = "use weights_prototype instead"]
@@ -439,6 +461,7 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
         self.weights_prototype(weights_name)
     }
 }
+
 
 #[cfg(test)]
 #[cfg(not(feature = "mock_runtime"))]
@@ -542,7 +565,6 @@ mod tests {
 
         let mut refitter = Refitter::new(&engine, &logger).expect("refitter");
 
-        // Discover refittable weights
         let all = refitter.all_weights(64).expect("get_all_weights");
         assert!(
             !all.is_empty(),
@@ -550,10 +572,8 @@ mod tests {
         );
         let weight_name = &all[0];
 
-        // Prototype: type and count (values pointer is null)
         let proto = refitter.weights_prototype(weight_name);
         assert!(proto.count >= 0 || proto.count == -1);
-        // Refit with same shape: 4 floats
         let new_vals: [f32; 4] = [10.0, 20.0, 30.0, 40.0];
         let new_weights = Weights {
             data_type: DataType::kFLOAT,

@@ -5,9 +5,11 @@
 
 use std::marker::PhantomData;
 
-use cxx::UniquePtr;
 use log::trace;
 use trtx_sys::nvinfer1;
+use trtx_sys::shim::{
+    trtx_runtime_deserialize_cuda_engine, trtx_runtime_destroy, TrtxRuntime,
+};
 
 pub use crate::cuda_engine::CudaEngine;
 pub use crate::engine_inspector::EngineInspector;
@@ -17,7 +19,7 @@ use crate::logger::Logger;
 
 /// [`trtx_sys::nvinfer1::IRuntime`] — C++ [`nvinfer1::IRuntime`](https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_i_runtime.html).
 pub struct Runtime<'logger> {
-    inner: UniquePtr<nvinfer1::IRuntime>,
+    inner: *mut TrtxRuntime,
     _logger: PhantomData<&'logger Logger>,
 }
 
@@ -64,13 +66,13 @@ impl<'runtime> Runtime<'runtime> {
             }
             debug!("created TensorRT runtime");
             Ok(Runtime {
-                inner: unsafe { UniquePtr::from_raw(runtime_ptr) },
+                inner: runtime_ptr as *mut TrtxRuntime,
                 _logger: Default::default(),
             })
         }
         #[cfg(feature = "mock_runtime")]
         Ok(Runtime {
-            inner: UniquePtr::null(),
+            inner: std::ptr::null_mut(),
             _logger: Default::default(),
         })
     }
@@ -80,35 +82,28 @@ impl<'runtime> Runtime<'runtime> {
         if cfg!(feature = "mock_runtime") {
             Ok(unsafe { CudaEngine::from_ptr(std::ptr::null_mut()) })
         } else {
-            unsafe {
-                let engine = self.inner.pin_mut().deserializeCudaEngine(
-                    data.as_ref().as_ptr() as *const autocxx::c_void,
+            let engine_ptr = unsafe {
+                trtx_runtime_deserialize_cuda_engine(
+                    self.inner,
+                    data.as_ptr() as *const std::ffi::c_void,
                     data.len(),
-                );
-                Ok(CudaEngine::from_ptr(engine.as_mut().ok_or_else(|| {
-                    Error::Runtime("Failed to deserialize engine".to_string())
-                })?))
+                )
+            } as *mut nvinfer1::ICudaEngine;
+            if engine_ptr.is_null() {
+                return Err(Error::Runtime("Failed to deserialize engine".to_string()));
             }
+            Ok(unsafe { CudaEngine::from_ptr(engine_ptr) })
         }
     }
-    //pub fn deserialize_cuda_engine_v2(
-    //&'_ mut self,
-    //stream_reader: &'runtime mut StreamReaderV2,
-    //) -> Result<CudaEngine<'runtime>> {
-    //if cfg!(feature = "mock_runtime") {
-    //Ok(unsafe { CudaEngine::from_ptr(std::ptr::null_mut()) })
-    //} else {
-    //unsafe {
-    //let engine = self
-    //.inner
-    //.pin_mut()
-    //.deserializeCudaEngine1(stream_reader.pin_mut());
-    //Ok(CudaEngine::from_ptr(engine.as_mut().ok_or_else(|| {
-    //Error::Runtime("Failed to deserialize engine".to_string())
-    //})?))
-    //}
-    //}
-    //}
+}
+
+impl Drop for Runtime<'_> {
+    fn drop(&mut self) {
+        if !self.inner.is_null() {
+            unsafe { trtx_runtime_destroy(self.inner) };
+            self.inner = std::ptr::null_mut();
+        }
+    }
 }
 
 #[cfg(test)]

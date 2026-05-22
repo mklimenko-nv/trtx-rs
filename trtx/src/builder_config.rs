@@ -12,8 +12,8 @@ use crate::optimization_profile::OptimizationProfile;
 use crate::Builder;
 use crate::Error;
 use crate::Result;
-use cxx::UniquePtr;
-use trtx_sys::nvinfer1::{self, IBuilderConfig};
+use trtx_sys::nvinfer1;
+use trtx_sys::shim::{self as shim, TrtxBuilderConfig};
 use trtx_sys::{
     BuilderFlag, DeviceType, EngineCapability, HardwareCompatibilityLevel, MemoryPoolType,
     PreviewFeature, ProfilingVerbosity, RuntimePlatform, TilingOptimizationLevel,
@@ -24,7 +24,7 @@ use trtx_sys::ComputeCapability;
 
 /// [`trtx_sys::nvinfer1::IBuilderConfig`] — C++ [`nvinfer1::IBuilderConfig`](https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_i_builder_config.html).
 pub struct BuilderConfig<'builder> {
-    pub(crate) inner: UniquePtr<IBuilderConfig>,
+    pub(crate) inner: *mut TrtxBuilderConfig,
     progress_monitor: Option<Pin<Box<ProgressMonitor>>>,
     _builder: PhantomData<&'builder Builder<'builder>>,
 }
@@ -36,7 +36,7 @@ impl<'builder> BuilderConfig<'builder> {
             return Err(Error::BuilderConfigCreationFailed);
         }
         Ok(Self {
-            inner: unsafe { UniquePtr::from_raw(builder_config) },
+            inner: builder_config as *mut TrtxBuilderConfig,
             progress_monitor: None,
             _builder: Default::default(),
         })
@@ -50,20 +50,17 @@ impl<'builder> BuilderConfig<'builder> {
     ) -> Result<()> {
         let progress_monitor = ProgressMonitor::new(progress_monitor)?;
         if self.progress_monitor.is_some() {
-            // would need to make sure that we don't destroy a monitor still in use
-            // could offer this as an unsafe method for users who only set this when there is no
-            // build process active. Or we only accept a ref to progress monitor and force user
-            // via lifetimes to keep this alive for builder config lifetime
             panic!("Setting a progress monitor more than once not supported at the moment");
         }
         self.progress_monitor = Some(progress_monitor);
         #[cfg(not(feature = "mock"))]
         unsafe {
-            self.inner.pin_mut().setProgressMonitor(
+            shim::trtx_builder_config_set_progress_monitor(
+                self.inner,
                 self.progress_monitor
                     .as_mut()
                     .expect("progress_monitor can't be empty. we just set it")
-                    .as_trt_progress_monitor(),
+                    .as_trt_progress_monitor() as *mut std::ffi::c_void,
             )
         };
         Ok(())
@@ -72,19 +69,24 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::setMemoryPoolLimit]
     pub fn set_memory_pool_limit(&mut self, pool: MemoryPoolType, size: usize) {
         #[cfg(not(feature = "mock"))]
-        self.inner.pin_mut().setMemoryPoolLimit(pool.into(), size);
+        unsafe {
+            shim::trtx_builder_config_set_memory_pool_limit(self.inner, pool as i32, size)
+        };
     }
 
     /// See [IBuilderConfig::setProfilingVerbosity]
     pub fn set_profiling_verbosity(&mut self, verbosity: ProfilingVerbosity) {
         #[cfg(not(feature = "mock"))]
-        self.inner.pin_mut().setProfilingVerbosity(verbosity.into());
+        unsafe {
+            shim::trtx_builder_config_set_profiling_verbosity(self.inner, verbosity as i32)
+        };
     }
 
     /// See [IBuilderConfig::getProfilingVerbosity]
     pub fn profiling_verbosity(&self) -> ProfilingVerbosity {
         if cfg!(not(feature = "mock")) {
-            self.inner.getProfilingVerbosity().into()
+            let raw = unsafe { shim::trtx_builder_config_get_profiling_verbosity(self.inner) };
+            unsafe { std::mem::transmute::<i32, ProfilingVerbosity>(raw) }
         } else {
             ProfilingVerbosity::kNONE
         }
@@ -98,13 +100,15 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::setAvgTimingIterations]
     pub fn set_avg_timing_iterations(&mut self, avg_timing: i32) {
         #[cfg(not(feature = "mock"))]
-        self.inner.pin_mut().setAvgTimingIterations(avg_timing);
+        unsafe {
+            shim::trtx_builder_config_set_avg_timing_iterations(self.inner, avg_timing)
+        };
     }
 
     /// See [IBuilderConfig::getAvgTimingIterations]
     pub fn avg_timing_iterations(&self) -> i32 {
         if cfg!(not(feature = "mock")) {
-            self.inner.getAvgTimingIterations()
+            unsafe { shim::trtx_builder_config_get_avg_timing_iterations(self.inner) }
         } else {
             0
         }
@@ -118,13 +122,16 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::setEngineCapability]
     pub fn set_engine_capability(&mut self, capability: EngineCapability) {
         #[cfg(not(feature = "mock"))]
-        self.inner.pin_mut().setEngineCapability(capability.into());
+        unsafe {
+            shim::trtx_builder_config_set_engine_capability(self.inner, capability as i32)
+        };
     }
 
     /// See [IBuilderConfig::getEngineCapability]
     pub fn engine_capability(&self) -> EngineCapability {
         if cfg!(not(feature = "mock")) {
-            self.inner.getEngineCapability().into()
+            let raw = unsafe { shim::trtx_builder_config_get_engine_capability(self.inner) };
+            unsafe { std::mem::transmute::<i32, EngineCapability>(raw) }
         } else {
             EngineCapability::kSTANDARD
         }
@@ -138,13 +145,15 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::setFlags]
     pub fn set_flags(&mut self, flags: u32) {
         #[cfg(not(feature = "mock"))]
-        self.inner.pin_mut().setFlags(flags);
+        unsafe {
+            shim::trtx_builder_config_set_flags(self.inner, flags)
+        };
     }
 
     /// See [IBuilderConfig::getFlags]
     pub fn flags(&self) -> u32 {
         if cfg!(not(feature = "mock")) {
-            self.inner.getFlags()
+            unsafe { shim::trtx_builder_config_get_flags(self.inner) }
         } else {
             0
         }
@@ -158,19 +167,23 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::setFlag]
     pub fn set_flag(&mut self, flag: BuilderFlag) {
         #[cfg(not(feature = "mock"))]
-        self.inner.pin_mut().setFlag(flag.into());
+        unsafe {
+            shim::trtx_builder_config_set_flag(self.inner, flag as i32)
+        };
     }
 
     /// See [IBuilderConfig::clearFlag]
     pub fn clear_flag(&mut self, flag: BuilderFlag) {
         #[cfg(not(feature = "mock"))]
-        self.inner.pin_mut().clearFlag(flag.into());
+        unsafe {
+            shim::trtx_builder_config_clear_flag(self.inner, flag as i32)
+        };
     }
 
     /// See [IBuilderConfig::getFlag]
     pub fn flag(&self, flag: BuilderFlag) -> bool {
         if cfg!(not(feature = "mock")) {
-            self.inner.getFlag(flag.into())
+            unsafe { shim::trtx_builder_config_get_flag(self.inner, flag as i32) != 0 }
         } else {
             false
         }
@@ -184,13 +197,15 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::setDLACore]
     pub fn set_dla_core(&mut self, dla_core: i32) {
         #[cfg(not(feature = "mock"))]
-        self.inner.pin_mut().setDLACore(dla_core);
+        unsafe {
+            shim::trtx_builder_config_set_dla_core(self.inner, dla_core)
+        };
     }
 
     /// See [IBuilderConfig::getDLACore]
     pub fn dla_core(&self) -> i32 {
         if cfg!(not(feature = "mock")) {
-            self.inner.getDLACore()
+            unsafe { shim::trtx_builder_config_get_dla_core(self.inner) }
         } else {
             0
         }
@@ -204,15 +219,16 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::setDefaultDeviceType]
     pub fn set_default_device_type(&mut self, device_type: DeviceType) {
         #[cfg(not(feature = "mock"))]
-        self.inner
-            .pin_mut()
-            .setDefaultDeviceType(device_type.into());
+        unsafe {
+            shim::trtx_builder_config_set_default_device_type(self.inner, device_type as i32)
+        };
     }
 
     /// See [IBuilderConfig::getDefaultDeviceType]
     pub fn default_device_type(&self) -> DeviceType {
         if cfg!(not(feature = "mock")) {
-            self.inner.getDefaultDeviceType().into()
+            let raw = unsafe { shim::trtx_builder_config_get_default_device_type(self.inner) };
+            unsafe { std::mem::transmute::<i32, DeviceType>(raw) }
         } else {
             DeviceType::kGPU
         }
@@ -226,13 +242,15 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::reset]
     pub fn reset(&mut self) {
         #[cfg(not(feature = "mock"))]
-        self.inner.pin_mut().reset();
+        unsafe {
+            shim::trtx_builder_config_reset(self.inner)
+        };
     }
 
     /// See [IBuilderConfig::getNbOptimizationProfiles]
     pub fn nb_optimization_profiles(&self) -> i32 {
         if cfg!(not(feature = "mock")) {
-            self.inner.getNbOptimizationProfiles()
+            unsafe { shim::trtx_builder_config_get_nb_optimization_profiles(self.inner) }
         } else {
             0
         }
@@ -252,9 +270,7 @@ impl<'builder> BuilderConfig<'builder> {
         #[cfg(not(feature = "mock"))]
         {
             let idx = unsafe {
-                self.inner
-                    .pin_mut()
-                    .addOptimizationProfile(profile.as_autocxx_mut())
+                shim::trtx_builder_config_add_optimization_profile(self.inner, profile.inner)
             };
             if idx >= 0 {
                 Ok(idx)
@@ -269,7 +285,8 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::setTacticSources]
     pub fn set_tactic_sources(&mut self, sources: u32) -> crate::Result<()> {
         if cfg!(not(feature = "mock")) {
-            if self.inner.pin_mut().setTacticSources(sources) {
+            let ok = unsafe { shim::trtx_builder_config_set_tactic_sources(self.inner, sources) };
+            if ok != 0 {
                 Ok(())
             } else {
                 Err(crate::Error::FailedToSetProperty(
@@ -284,7 +301,7 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::getTacticSources]
     pub fn tactic_sources(&self) -> u32 {
         if cfg!(not(feature = "mock")) {
-            self.inner.getTacticSources()
+            unsafe { shim::trtx_builder_config_get_tactic_sources(self.inner) }
         } else {
             0
         }
@@ -298,7 +315,7 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::getMemoryPoolLimit]
     pub fn memory_pool_limit(&self, pool: MemoryPoolType) -> usize {
         if cfg!(not(feature = "mock")) {
-            self.inner.getMemoryPoolLimit(pool.into())
+            unsafe { shim::trtx_builder_config_get_memory_pool_limit(self.inner, pool as i32) }
         } else {
             0
         }
@@ -312,15 +329,21 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::setPreviewFeature]
     pub fn set_preview_feature(&mut self, feature: PreviewFeature, enable: bool) {
         #[cfg(not(feature = "mock"))]
-        self.inner
-            .pin_mut()
-            .setPreviewFeature(feature.into(), enable);
+        unsafe {
+            shim::trtx_builder_config_set_preview_feature(
+                self.inner,
+                feature as i32,
+                enable as i32,
+            )
+        };
     }
 
     /// See [IBuilderConfig::getPreviewFeature]
     pub fn preview_feature(&self, feature: PreviewFeature) -> bool {
         if cfg!(not(feature = "mock")) {
-            self.inner.getPreviewFeature(feature.into())
+            unsafe {
+                shim::trtx_builder_config_get_preview_feature(self.inner, feature as i32) != 0
+            }
         } else {
             false
         }
@@ -334,13 +357,15 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::setBuilderOptimizationLevel]
     pub fn set_builder_optimization_level(&mut self, level: i32) {
         #[cfg(not(feature = "mock"))]
-        self.inner.pin_mut().setBuilderOptimizationLevel(level);
+        unsafe {
+            shim::trtx_builder_config_set_builder_optimization_level(self.inner, level)
+        };
     }
 
     /// See [IBuilderConfig::getBuilderOptimizationLevel]
     pub fn builder_optimization_level(&mut self) -> i32 {
         if cfg!(not(feature = "mock")) {
-            self.inner.pin_mut().getBuilderOptimizationLevel()
+            unsafe { shim::trtx_builder_config_get_builder_optimization_level(self.inner) }
         } else {
             0
         }
@@ -354,14 +379,15 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::setHardwareCompatibilityLevel]
     pub fn set_hardware_compatibility_level(&mut self, level: HardwareCompatibilityLevel) {
         #[cfg(not(feature = "mock"))]
-        self.inner
-            .pin_mut()
-            .setHardwareCompatibilityLevel(level.into());
+        unsafe {
+            shim::trtx_builder_config_set_hardware_compatibility_level(self.inner, level as i32)
+        };
     }
 
     /// See [IBuilderConfig::getHardwareCompatibilityLevel]
     pub fn hardware_compatibility_level(&self) -> HardwareCompatibilityLevel {
-        self.inner.getHardwareCompatibilityLevel().into()
+        let raw = unsafe { shim::trtx_builder_config_get_hardware_compatibility_level(self.inner) };
+        unsafe { std::mem::transmute::<i32, HardwareCompatibilityLevel>(raw) }
     }
 
     #[deprecated = "use hardware_compatibility_level instead"]
@@ -372,13 +398,15 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::setMaxAuxStreams]
     pub fn set_max_aux_streams(&mut self, nb_streams: i32) {
         #[cfg(not(feature = "mock"))]
-        self.inner.pin_mut().setMaxAuxStreams(nb_streams);
+        unsafe {
+            shim::trtx_builder_config_set_max_aux_streams(self.inner, nb_streams)
+        };
     }
 
     /// See [IBuilderConfig::getMaxAuxStreams]
     pub fn max_aux_streams(&self) -> i32 {
         if cfg!(not(feature = "mock")) {
-            self.inner.getMaxAuxStreams()
+            unsafe { shim::trtx_builder_config_get_max_aux_streams(self.inner) }
         } else {
             0
         }
@@ -392,13 +420,16 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::setRuntimePlatform]
     pub fn set_runtime_platform(&mut self, platform: RuntimePlatform) {
         #[cfg(not(feature = "mock"))]
-        self.inner.pin_mut().setRuntimePlatform(platform.into());
+        unsafe {
+            shim::trtx_builder_config_set_runtime_platform(self.inner, platform as i32)
+        };
     }
 
     /// See [IBuilderConfig::getRuntimePlatform]
     pub fn runtime_platform(&self) -> RuntimePlatform {
         if cfg!(not(feature = "mock")) {
-            self.inner.getRuntimePlatform().into()
+            let raw = unsafe { shim::trtx_builder_config_get_runtime_platform(self.inner) };
+            unsafe { std::mem::transmute::<i32, RuntimePlatform>(raw) }
         } else {
             RuntimePlatform::kSAME_AS_BUILD
         }
@@ -412,13 +443,15 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::setMaxNbTactics]
     pub fn set_max_nb_tactics(&mut self, max_nb_tactics: i32) {
         #[cfg(not(feature = "mock"))]
-        self.inner.pin_mut().setMaxNbTactics(max_nb_tactics);
+        unsafe {
+            shim::trtx_builder_config_set_max_nb_tactics(self.inner, max_nb_tactics)
+        };
     }
 
     /// See [IBuilderConfig::getMaxNbTactics]
     pub fn max_nb_tactics(&self) -> i32 {
         if cfg!(not(feature = "mock")) {
-            self.inner.getMaxNbTactics()
+            unsafe { shim::trtx_builder_config_get_max_nb_tactics(self.inner) }
         } else {
             0
         }
@@ -435,11 +468,10 @@ impl<'builder> BuilderConfig<'builder> {
         level: TilingOptimizationLevel,
     ) -> crate::Result<()> {
         if cfg!(not(feature = "mock")) {
-            if self
-                .inner
-                .pin_mut()
-                .setTilingOptimizationLevel(level.into())
-            {
+            let ok = unsafe {
+                shim::trtx_builder_config_set_tiling_optimization_level(self.inner, level as i32)
+            };
+            if ok != 0 {
                 Ok(())
             } else {
                 Err(crate::Error::FailedToSetProperty(
@@ -454,7 +486,9 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::getTilingOptimizationLevel]
     pub fn tiling_optimization_level(&self) -> TilingOptimizationLevel {
         if cfg!(not(feature = "mock")) {
-            self.inner.getTilingOptimizationLevel().into()
+            let raw =
+                unsafe { shim::trtx_builder_config_get_tiling_optimization_level(self.inner) };
+            unsafe { std::mem::transmute::<i32, TilingOptimizationLevel>(raw) }
         } else {
             TilingOptimizationLevel::kNONE
         }
@@ -468,7 +502,8 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::setL2LimitForTiling]
     pub fn set_l2_limit_for_tiling(&mut self, size: i64) -> crate::Result<()> {
         if cfg!(not(feature = "mock")) {
-            if self.inner.pin_mut().setL2LimitForTiling(size) {
+            let ok = unsafe { shim::trtx_builder_config_set_l2_limit_for_tiling(self.inner, size) };
+            if ok != 0 {
                 Ok(())
             } else {
                 Err(crate::Error::FailedToSetProperty(
@@ -483,7 +518,7 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::getL2LimitForTiling]
     pub fn l2_limit_for_tiling(&self) -> i64 {
         if cfg!(not(feature = "mock")) {
-            self.inner.getL2LimitForTiling()
+            unsafe { shim::trtx_builder_config_get_l2_limit_for_tiling(self.inner) }
         } else {
             0
         }
@@ -501,11 +536,13 @@ impl<'builder> BuilderConfig<'builder> {
         max_nb_compute_capabilities: i32,
     ) -> crate::Result<()> {
         if cfg!(not(feature = "mock")) {
-            if self
-                .inner
-                .pin_mut()
-                .setNbComputeCapabilities(max_nb_compute_capabilities)
-            {
+            let ok = unsafe {
+                shim::trtx_builder_config_set_nb_compute_capabilities(
+                    self.inner,
+                    max_nb_compute_capabilities,
+                )
+            };
+            if ok != 0 {
                 Ok(())
             } else {
                 Err(crate::Error::FailedToSetProperty(
@@ -521,7 +558,7 @@ impl<'builder> BuilderConfig<'builder> {
     #[cfg(not(feature = "enterprise"))]
     pub fn nb_compute_capabilities(&self) -> i32 {
         if cfg!(not(feature = "mock")) {
-            self.inner.getNbComputeCapabilities()
+            unsafe { shim::trtx_builder_config_get_nb_compute_capabilities(self.inner) }
         } else {
             0
         }
@@ -541,11 +578,14 @@ impl<'builder> BuilderConfig<'builder> {
         index: i32,
     ) -> crate::Result<()> {
         if cfg!(not(feature = "mock")) {
-            if self
-                .inner
-                .pin_mut()
-                .setComputeCapability(compute_capability.into(), index)
-            {
+            let ok = unsafe {
+                shim::trtx_builder_config_set_compute_capability(
+                    self.inner,
+                    compute_capability as i32,
+                    index,
+                )
+            };
+            if ok != 0 {
                 Ok(())
             } else {
                 Err(crate::Error::FailedToSetProperty(
@@ -561,7 +601,9 @@ impl<'builder> BuilderConfig<'builder> {
     /// See [IBuilderConfig::getComputeCapability]
     pub fn compute_capability(&self, index: i32) -> ComputeCapability {
         if cfg!(not(feature = "mock")) {
-            self.inner.getComputeCapability(index).into()
+            let raw =
+                unsafe { shim::trtx_builder_config_get_compute_capability(self.inner, index) };
+            unsafe { std::mem::transmute::<i32, ComputeCapability>(raw) }
         } else {
             ComputeCapability::kNONE
         }
@@ -571,6 +613,15 @@ impl<'builder> BuilderConfig<'builder> {
     #[deprecated = "use compute_capability instead"]
     pub fn get_compute_capability(&self, index: i32) -> ComputeCapability {
         self.compute_capability(index)
+    }
+}
+
+impl Drop for BuilderConfig<'_> {
+    fn drop(&mut self) {
+        if !self.inner.is_null() {
+            unsafe { shim::trtx_builder_config_destroy(self.inner) };
+            self.inner = std::ptr::null_mut();
+        }
     }
 }
 

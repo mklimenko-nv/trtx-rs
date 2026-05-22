@@ -8,11 +8,15 @@ use crate::interfaces::{ErrorRecorder, RecordError};
 use crate::logger::Logger;
 use crate::network::NetworkDefinition;
 use crate::optimization_profile::OptimizationProfile;
-use autocxx::cxx::memory::UniquePtr;
 use log::{debug, info};
 use std::marker::PhantomData;
 use std::pin::Pin;
-use trtx_sys::nvinfer1::IBuilder;
+use trtx_sys::nvinfer1;
+use trtx_sys::shim::{
+    trtx_builder_build_serialized_network, trtx_builder_create_builder_config,
+    trtx_builder_create_network_v2, trtx_builder_create_optimization_profile,
+    trtx_builder_destroy, trtx_builder_set_error_recorder, TrtxBuilder,
+};
 
 /// Network definition builder flags
 pub mod network_flags {
@@ -32,7 +36,7 @@ pub use trtx_sys::{
 ///
 /// [`trtx_sys::nvinfer1::IBuilder`] — C++ [`nvinfer1::IBuilder`](https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_i_builder.html).
 pub struct Builder<'a> {
-    inner: UniquePtr<IBuilder>,
+    inner: *mut TrtxBuilder,
     _logger: PhantomData<&'a Logger>,
     error_recorder: Option<Pin<Box<ErrorRecorder>>>,
 }
@@ -81,14 +85,14 @@ impl<'builder> Builder<'builder> {
             }
             info!("Created TensorRT builder");
             Ok(Builder {
-                inner: unsafe { UniquePtr::from_raw(builder_ptr) },
+                inner: builder_ptr as *mut TrtxBuilder,
                 error_recorder: None,
                 _logger: Default::default(),
             })
         }
         #[cfg(feature = "mock")]
         Ok(Builder {
-            inner: UniquePtr::null(),
+            inner: std::ptr::null_mut(),
             _logger: Default::default(),
             error_recorder: None,
         })
@@ -99,16 +103,19 @@ impl<'builder> Builder<'builder> {
         if cfg!(feature = "mock") {
             Ok(NetworkDefinition::from_ptr(std::ptr::null_mut()))
         } else {
-            let network_ptr = self.inner.pin_mut().createNetworkV2(flags);
-            let network = unsafe { network_ptr.as_mut() }
-                .ok_or_else(|| Error::Runtime("Failed to create network".to_string()))?;
-            Ok(NetworkDefinition::from_ptr(network))
+            let network_ptr =
+                unsafe { trtx_builder_create_network_v2(self.inner, flags) } as *mut nvinfer1::INetworkDefinition;
+            if network_ptr.is_null() {
+                return Err(Error::Runtime("Failed to create network".to_string()));
+            }
+            Ok(NetworkDefinition::from_ptr(network_ptr))
         }
     }
 
     pub fn create_config(&'_ mut self) -> Result<BuilderConfig<'builder>> {
         #[cfg(not(feature = "mock"))]
-        let config_ptr = self.inner.pin_mut().createBuilderConfig();
+        let config_ptr =
+            unsafe { trtx_builder_create_builder_config(self.inner) } as *mut nvinfer1::IBuilderConfig;
         #[cfg(feature = "mock")]
         let config_ptr = std::ptr::null_mut();
         BuilderConfig::new(config_ptr)
@@ -127,27 +134,30 @@ impl<'builder> Builder<'builder> {
             Ok(unsafe { HostMemory::from_raw(std::ptr::null_mut()) })
         } else {
             let serialized_engine = unsafe {
-                self.inner
-                    .pin_mut()
-                    .buildSerializedNetwork(network.inner.pin_mut(), config.inner.pin_mut())
-                    .as_mut()
+                trtx_builder_build_serialized_network(
+                    self.inner,
+                    network.inner.as_mut_ptr() as *mut trtx_sys::shim::TrtxNetworkDefinition,
+                    config.inner,
+                )
+            } as *mut nvinfer1::IHostMemory;
+            if serialized_engine.is_null() {
+                return Err(Error::Runtime(
+                    "Failed to build serialized network".to_string(),
+                ));
             }
-            .ok_or_else(|| Error::Runtime("Failed to build serialized network".to_string()))?;
-
             debug!("Build finished");
             Ok(unsafe { HostMemory::from_raw(serialized_engine) })
         }
     }
 
     pub fn creata_optimization_profile(&mut self) -> Result<OptimizationProfile<'builder>> {
+        let profile_ptr =
+            unsafe { trtx_builder_create_optimization_profile(self.inner) }
+                as *mut nvinfer1::IOptimizationProfile;
         let profile = unsafe {
-            self.inner
-                .pin_mut()
-                .createOptimizationProfile()
+            profile_ptr
                 .as_mut()
-                .ok_or_else(|| {
-                    Error::Runtime("Failed to create optimization profile".to_string())
-                })?
+                .ok_or_else(|| Error::Runtime("Failed to create optimization profile".to_string()))?
         };
         Ok(OptimizationProfile::from_raw(profile))
     }
@@ -172,8 +182,17 @@ impl<'builder> Builder<'builder> {
             .as_trt_error_recorder();
         #[cfg(not(feature = "mock"))]
         unsafe {
-            self.inner.pin_mut().setErrorRecorder(rec)
+            trtx_builder_set_error_recorder(self.inner, rec as *mut std::ffi::c_void)
         };
         Ok(())
+    }
+}
+
+impl Drop for Builder<'_> {
+    fn drop(&mut self) {
+        if !self.inner.is_null() {
+            unsafe { trtx_builder_destroy(self.inner) };
+            self.inner = std::ptr::null_mut();
+        }
     }
 }
