@@ -18,21 +18,30 @@ use trtx_sys::{TensorFormat, TensorLocation};
 
 /// [`nvinfer1::ISerializationConfig`] — C++ [`nvinfer1::ISerializationConfig`](https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_i_serialization_config.html).
 pub struct SerializationConfig<'cuda_engine> {
-    inner: UniquePtr<nvinfer1::ISerializationConfig>,
+    pub(crate) inner: *mut trtx_sys::shim::TrtxSerializationConfig,
     _runtime: PhantomData<&'cuda_engine nvinfer1::ICudaEngine>,
 }
 impl SerializationConfig<'_> {
+    unsafe fn from_raw(ptr: *mut nvinfer1::ISerializationConfig) -> Self {
+        Self {
+            inner: ptr as *mut trtx_sys::shim::TrtxSerializationConfig,
+            _runtime: Default::default(),
+        }
+    }
+
     /// See [nvinfer1::ISerializationConfig::getFlag]
     pub fn flag(&self, flag: SerializationFlag) -> bool {
-        self.inner.getFlag(flag.into())
+        unsafe { trtx_sys::shim::trtx_serialization_config_get_flag(self.inner, flag as i32) != 0 }
     }
     /// See [nvinfer1::SerializationConfig::getFlags]
     pub fn flags(&self) -> u32 {
-        self.inner.getFlags()
+        unsafe { trtx_sys::shim::trtx_serialization_config_get_flags(self.inner) }
     }
     /// See [nvinfer1::ISerializationConfig::setFlag]
     pub fn set_flag(&mut self, flag: SerializationFlag) -> Result<()> {
-        if self.inner.pin_mut().setFlag(flag.into()) {
+        let ok =
+            unsafe { trtx_sys::shim::trtx_serialization_config_set_flag(self.inner, flag as i32) };
+        if ok != 0 {
             Ok(())
         } else {
             Err(Error::FailedToSetProperty(
@@ -42,7 +51,8 @@ impl SerializationConfig<'_> {
     }
     /// See [nvinfer1::ISerializationConfig::setFlags]
     pub fn set_flags(&mut self, flags: u32) -> Result<()> {
-        if self.inner.pin_mut().setFlags(flags) {
+        let ok = unsafe { trtx_sys::shim::trtx_serialization_config_set_flags(self.inner, flags) };
+        if ok != 0 {
             Ok(())
         } else {
             Err(Error::FailedToSetProperty(
@@ -52,12 +62,23 @@ impl SerializationConfig<'_> {
     }
     /// See [nvinfer1::ISerializationConfig::clearFlag]
     pub fn clear_flag(&mut self, flag: SerializationFlag) -> Result<()> {
-        if self.inner.pin_mut().clearFlag(flag.into()) {
+        let ok = unsafe {
+            trtx_sys::shim::trtx_serialization_config_clear_flag(self.inner, flag as i32)
+        };
+        if ok != 0 {
             Ok(())
         } else {
             Err(Error::FailedToSetProperty(
                 PropertySetAttempt::SerializationFlag,
             ))
+        }
+    }
+}
+
+impl Drop for SerializationConfig<'_> {
+    fn drop(&mut self) {
+        if !self.inner.is_null() {
+            unsafe { trtx_sys::shim::trtx_serialization_config_destroy(self.inner) };
         }
     }
 }
@@ -295,25 +316,17 @@ impl<'engine> CudaEngine<'engine> {
     pub fn create_engine_inspector(&self) -> Result<EngineInspector<'_>> {
         #[cfg(not(feature = "mock_runtime"))]
         {
-            use crate::engine_inspector::EngineInspector;
-
             let inspector = self.inner.createEngineInspector();
-            let inspector = unsafe {
-                inspector.as_mut().ok_or_else(|| {
-                    Error::Runtime("Failed to create engine inspector".to_string())
-                })?
-            };
-            Ok(EngineInspector {
-                inner: unsafe { UniquePtr::from_raw(inspector) },
-                _engine: Default::default(),
-            })
+            if inspector.is_null() {
+                return Err(Error::Runtime(
+                    "Failed to create engine inspector".to_string(),
+                ));
+            }
+            Ok(unsafe { EngineInspector::from_raw(inspector) })
         }
         #[cfg(feature = "mock_runtime")]
         {
-            Ok(EngineInspector {
-                inner: UniquePtr::null(),
-                _engine: Default::default(),
-            })
+            Ok(unsafe { EngineInspector::from_raw(std::ptr::null_mut()) })
         }
     }
 
@@ -340,17 +353,13 @@ impl<'engine> CudaEngine<'engine> {
 
     /// See [nvinfer1::ICudaEngine::createSerializationConfig]
     pub fn create_serialization_config(&mut self) -> Result<SerializationConfig<'engine>> {
-        let config = unsafe {
-            self.inner
-                .pin_mut()
-                .createSerializationConfig()
-                .as_mut()
-                .ok_or_else(|| Error::Runtime("SerializationConfig creation failed".to_string()))?
-        };
-        Ok(SerializationConfig {
-            inner: unsafe { UniquePtr::from_raw(config) },
-            _runtime: Default::default(),
-        })
+        let config = self.inner.pin_mut().createSerializationConfig();
+        if config.is_null() {
+            return Err(Error::Runtime(
+                "SerializationConfig creation failed".to_string(),
+            ));
+        }
+        Ok(unsafe { SerializationConfig::from_raw(config) })
     }
 
     /// See [nvinfer1::ICudaEngine::serializeWithConfig]
@@ -359,9 +368,14 @@ impl<'engine> CudaEngine<'engine> {
         config: &mut SerializationConfig,
     ) -> Result<HostMemory<'engine>> {
         if !cfg!(feature = "mock_runtime") {
+            // The autocxx-bound serializeWithConfig expects &mut nvinfer1::ISerializationConfig.
+            // The opaque shim pointer in SerializationConfig is bit-compatible.
+            let autocxx_cfg = unsafe {
+                &mut *(config.inner as *mut nvinfer1::ISerializationConfig)
+            };
             let host_mem = unsafe {
                 self.inner
-                    .serializeWithConfig(config.inner.pin_mut())
+                    .serializeWithConfig(std::pin::Pin::new_unchecked(autocxx_cfg))
                     .as_mut()
                     .ok_or_else(|| {
                         Error::Runtime("Failed to serialize ICudaEngine with config".to_string())

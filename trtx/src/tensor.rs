@@ -1,9 +1,21 @@
 use std::pin::Pin;
 
 use crate::{network::check_network, Error, NetworkDefinition, Result};
+use trtx_sys::shim::{
+    trtx_tensor_get_dimensions, trtx_tensor_get_name, trtx_tensor_get_type,
+    trtx_tensor_is_execution_tensor, trtx_tensor_is_network_input,
+    trtx_tensor_is_network_output, trtx_tensor_is_shape_tensor, trtx_tensor_set_allowed_formats,
+    trtx_tensor_set_dimension_name, trtx_tensor_set_dimensions, trtx_tensor_set_name, TrtxDims,
+    TrtxTensor,
+};
 use trtx_sys::{nvinfer1, DataType, Dims64};
 
 /// [`trtx_sys::nvinfer1::ITensor`] — C++ [`nvinfer1::ITensor`](https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_i_tensor.html).
+///
+/// The inner pointer is the autocxx-typed `*mut nvinfer1::ITensor` for now so
+/// callers inside [`crate::network`] can continue passing tensors into the
+/// still-autocxx-bound layer methods (`pin_mut()` / `as_ref()`). The public
+/// API in this file talks to the C shim by casting to [`TrtxTensor`].
 #[derive(Clone, Copy)]
 pub struct Tensor<'network> {
     pub(crate) inner: *mut nvinfer1::ITensor,
@@ -37,10 +49,14 @@ impl Tensor<'_> {
         unsafe { self.inner.as_mut().unwrap() }
     }
 
+    fn shim(&self) -> *mut TrtxTensor {
+        self.inner as *mut TrtxTensor
+    }
+
     /// See [nvinfer1::ITensor::getName]
     pub fn name(&self, network: &NetworkDefinition) -> Result<String> {
         check_network!(network, self);
-        let name_ptr = self.as_ref().getName();
+        let name_ptr = unsafe { trtx_tensor_get_name(self.shim()) };
         if name_ptr.is_null() {
             return Err(Error::Runtime("Failed to get tensor name".to_string()));
         }
@@ -51,9 +67,7 @@ impl Tensor<'_> {
     pub fn set_name(&self, network: &'_ mut NetworkDefinition, name: &str) -> Result<()> {
         check_network!(network, self);
         let name_cstr = std::ffi::CString::new(name)?;
-        unsafe {
-            self.pin_mut().setName(name_cstr.as_ptr());
-        }
+        unsafe { trtx_tensor_set_name(self.shim(), name_cstr.as_ptr()) };
         Ok(())
     }
 
@@ -66,9 +80,7 @@ impl Tensor<'_> {
     ) -> Result<()> {
         check_network!(network, self);
         let name_cstr = std::ffi::CString::new(name)?;
-        unsafe {
-            self.pin_mut().setDimensionName(index, name_cstr.as_ptr());
-        }
+        unsafe { trtx_tensor_set_dimension_name(self.shim(), index, name_cstr.as_ptr()) };
         Ok(())
     }
 
@@ -76,56 +88,60 @@ impl Tensor<'_> {
     pub fn set_dimensions(&mut self, network: &mut NetworkDefinition, dims: &[i64]) {
         check_network!(network, self);
         let dims = Dims64::from_slice(dims);
-        self.pin_mut().setDimensions(&dims);
+        let td = TrtxDims {
+            nb_dims: dims.nbDims,
+            d: dims.d,
+        };
+        unsafe { trtx_tensor_set_dimensions(self.shim(), &td) };
     }
 
     /// See [nvinfer1::ITensor::getDimensions]
     pub fn dimensions(&self, network: &NetworkDefinition) -> Result<Vec<i64>> {
         check_network!(network, self);
-        let result = self.as_ref().getDimensions();
-        if result.nbDims < 0 || result.nbDims >= 8 {
+        let result = unsafe { trtx_tensor_get_dimensions(self.shim()) };
+        if result.nb_dims < 0 || result.nb_dims >= 8 {
             let tensor_name = self
                 .name(network)
                 .unwrap_or_else(|e| format!("<failed to get tensor name: {e}>"));
             return Err(Error::FailedToGetTensorDimensions { tensor_name });
         }
-        Ok(result.d[..result.nbDims as usize].to_vec())
+        Ok(result.d[..result.nb_dims as usize].to_vec())
     }
 
     /// See [nvinfer1::ITensor::isExecutionTensor]
     pub fn is_execution_tensor(&self, network: &NetworkDefinition) -> bool {
         check_network!(network, self);
-        self.as_ref().isExecutionTensor()
+        unsafe { trtx_tensor_is_execution_tensor(self.shim()) != 0 }
     }
 
     /// See [nvinfer1::ITensor::isShapeTensor]
     pub fn is_shape_tensor(&self, network: &NetworkDefinition) -> bool {
         check_network!(network, self);
-        self.as_ref().isShapeTensor()
+        unsafe { trtx_tensor_is_shape_tensor(self.shim()) != 0 }
     }
 
     /// See [nvinfer1::ITensor::isNetworkInput]
     pub fn is_network_input(&self, network: &NetworkDefinition) -> bool {
         check_network!(network, self);
-        self.as_ref().isNetworkInput()
+        unsafe { trtx_tensor_is_network_input(self.shim()) != 0 }
     }
 
     /// See [nvinfer1::ITensor::isNetworkOutput]
     pub fn is_network_output(&self, network: &NetworkDefinition) -> bool {
         check_network!(network, self);
-        self.as_ref().isNetworkOutput()
+        unsafe { trtx_tensor_is_network_output(self.shim()) != 0 }
     }
 
     /// See [nvinfer1::ITensor::getType]
     pub fn data_type(&self, network: &NetworkDefinition) -> DataType {
         check_network!(network, self);
-        self.as_ref().getType().into()
+        let raw = unsafe { trtx_tensor_get_type(self.shim()) };
+        unsafe { std::mem::transmute::<i32, DataType>(raw) }
     }
 
     /// See [nvinfer1::ITensor::getType]
     pub fn r#type(&self, network: &NetworkDefinition) -> DataType {
-        check_network!(network, self);
-        self.as_ref().getType().into()
+        self.data_type(network)
     }
 
     /// See [nvinfer1::ITensor::getType]
@@ -143,7 +159,7 @@ impl Tensor<'_> {
         formats: u32,
     ) -> Result<()> {
         check_network!(network, self);
-        self.pin_mut().setAllowedFormats(formats);
+        unsafe { trtx_tensor_set_allowed_formats(self.shim(), formats) };
         Ok(())
     }
 }

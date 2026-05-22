@@ -11,12 +11,31 @@ use std::ffi::{CStr, CString};
 use std::marker::PhantomData;
 use std::pin::Pin;
 use trtx_sys::nvinfer1::{IConcatenationLayer, INetworkDefinition, ITensor};
+use trtx_sys::shim::{TrtxDims, TrtxLayer};
 use trtx_sys::InterpolationMode;
 use trtx_sys::{nvinfer1, LayerType, SampleMode, Weights};
 use trtx_sys::{AsLayer, AsLayerTyped};
 #[cfg(feature = "v_1_4")]
 use trtx_sys::{CollectiveOperation, MoEActType, ReduceOperation};
 use trtx_sys::{DataType, Dims64, MatrixOperation, ScaleMode, TopKOperation};
+
+/// Convert a slice of dimensions into the bit-compatible C shim representation.
+#[inline]
+fn slice_to_trtx_dims(s: &[i64]) -> TrtxDims {
+    let d = Dims64::from_slice(s);
+    TrtxDims {
+        nb_dims: d.nbDims,
+        d: d.d,
+    }
+}
+
+/// Convert a TrtxDims returned by the shim into a `Vec<i64>` (matching the
+/// `Dims64.d[..d.nbDims]` slicing the rest of the crate uses).
+#[inline]
+fn trtx_dims_to_vec(d: TrtxDims) -> Vec<i64> {
+    d.d[..d.nb_dims.max(0) as usize].to_vec()
+}
+
 
 /// Panics if the layer or tensor was created from a different network.
 macro_rules! check_network {
@@ -97,7 +116,9 @@ impl<'network, Inner: AsLayerTyped> Layer<'network, Inner> {
 impl<'network> Layer<'network, nvinfer1::ILayer> {
     /// See [nvinfer1::ILayer::getType] (dynamic dispatch)
     pub fn layer_type_dynamic(&self) -> LayerType {
-        self.inner.as_layer().getType().into()
+        let raw =
+            unsafe { trtx_sys::shim::trtx_layer_get_type(self.shim_layer_ptr_const()) };
+        unsafe { std::mem::transmute::<i32, LayerType>(raw) }
     }
 
     /// Create a generic ILayer (of unknown type)
@@ -116,6 +137,18 @@ impl<'network> Layer<'network, nvinfer1::ILayer> {
 }
 
 impl<'network, Inner: AsLayer> Layer<'network, Inner> {
+    /// Reinterpret the (still autocxx-typed) inner pointer as the universal
+    /// [`trtx_sys::shim::TrtxLayer`] opaque type. Every `nvinfer1::I*Layer`
+    /// derives from `ILayer` via single inheritance, so the pointer adjustment
+    /// is a no-op.
+    pub(crate) fn shim_layer_ptr(&mut self) -> *mut trtx_sys::shim::TrtxLayer {
+        unsafe { self.inner.as_mut().get_unchecked_mut() as *mut Inner as *mut _ }
+    }
+
+    pub(crate) fn shim_layer_ptr_const(&self) -> *const trtx_sys::shim::TrtxLayer {
+        (&*self.inner) as *const Inner as *const _
+    }
+
     /// See [nvinfer1::ILayer::setInput]
     pub fn set_input(
         &mut self,
@@ -129,16 +162,22 @@ impl<'network, Inner: AsLayer> Layer<'network, Inner> {
             layer_dbg(network, self),
             tensor_dbg(network, tensor)
         );
-        unsafe { self.inner.as_mut().get_unchecked_mut() }
-            .as_layer_pin_mut()
-            .setInput(index, tensor.pin_mut());
+        unsafe {
+            trtx_sys::shim::trtx_layer_set_input(
+                self.shim_layer_ptr(),
+                index,
+                tensor.inner as *mut trtx_sys::shim::TrtxTensor,
+            )
+        };
         Ok(())
     }
 
     /// See [nvinfer1::ILayer::getInput]
     pub fn input(&self, network: &'_ NetworkDefinition, index: i32) -> Result<Tensor<'network>> {
         check_network!(network, self);
-        let tensor = self.inner.as_layer().getInput(index);
+        let tensor =
+            unsafe { trtx_sys::shim::trtx_layer_get_input(self.shim_layer_ptr_const(), index) }
+                as *mut nvinfer1::ITensor;
         unsafe { Tensor::new(self.network, tensor) }
     }
 
@@ -154,7 +193,9 @@ impl<'network, Inner: AsLayer> Layer<'network, Inner> {
     /// See [nvinfer1::ILayer::getOutput]
     pub fn output(&self, network: &'_ NetworkDefinition, index: i32) -> Result<Tensor<'network>> {
         check_network!(network, self);
-        let tensor = self.inner.as_layer().getOutput(index);
+        let tensor =
+            unsafe { trtx_sys::shim::trtx_layer_get_output(self.shim_layer_ptr_const(), index) }
+                as *mut nvinfer1::ITensor;
         unsafe { Tensor::new(self.network, tensor) }
     }
 
@@ -169,7 +210,7 @@ impl<'network, Inner: AsLayer> Layer<'network, Inner> {
     /// See [nvinfer1::ILayer::getNbInputs]
     pub fn num_inputs(&self, network: &'_ NetworkDefinition) -> i32 {
         check_network!(network, self);
-        self.inner.as_layer().getNbInputs()
+        unsafe { trtx_sys::shim::trtx_layer_get_nb_inputs(self.shim_layer_ptr_const()) }
     }
 
     #[deprecated = "use num_inputs instead"]
@@ -180,7 +221,7 @@ impl<'network, Inner: AsLayer> Layer<'network, Inner> {
     /// See [nvinfer1::ILayer::getNbOutputs]
     pub fn num_outputs(&self, network: &'_ NetworkDefinition) -> i32 {
         check_network!(network, self);
-        self.inner.as_layer().getNbOutputs()
+        unsafe { trtx_sys::shim::trtx_layer_get_nb_outputs(self.shim_layer_ptr_const()) }
     }
 
     #[deprecated = "use num_outputs instead"]
@@ -192,22 +233,14 @@ impl<'network, Inner: AsLayer> Layer<'network, Inner> {
     pub fn set_name(&mut self, network: &'_ mut NetworkDefinition, name: &str) -> Result<()> {
         check_network!(network, self);
         let name = CString::new(name)?;
-        unsafe {
-            self.inner
-                .as_mut()
-                .get_unchecked_mut()
-                .as_layer_pin_mut()
-                .setName(name.as_ptr())
-        };
+        unsafe { trtx_sys::shim::trtx_layer_set_name(self.shim_layer_ptr(), name.as_ptr()) };
         Ok(())
     }
 
     /// See [nvinfer1::ILayer::getName]
     pub fn name(&self, network: &NetworkDefinition) -> String {
         check_network!(network, self);
-        let name = self.inner.as_layer().getName();
-        // must clone since layer may change name at any time! Cow from to_string_lossy() only
-        // possible if name immutable
+        let name = unsafe { trtx_sys::shim::trtx_layer_get_name(self.shim_layer_ptr_const()) };
         if name.is_null() {
             "(unamed)".to_string()
         } else {
@@ -363,8 +396,10 @@ impl ShuffleLayer<'_> {
         dims: &[i64],
     ) -> Result<()> {
         check_network!(network, self);
-        let dims_obj = trtx_sys::Dims::from_slice(dims);
-        self.inner.as_mut().setReshapeDimensions(&dims_obj);
+        let td = slice_to_trtx_dims(dims);
+        unsafe {
+            trtx_sys::shim::trtx_shuffle_layer_set_reshape_dimensions(self.shim_layer_ptr(), &td)
+        };
         Ok(())
     }
 
@@ -378,8 +413,12 @@ impl ShuffleLayer<'_> {
         let mut order_arr = [0i32; 8];
         let n = order.len().min(8);
         order_arr[..n].copy_from_slice(&order[..n]);
-        let perm = trtx_sys::nvinfer1::Permutation { order: order_arr };
-        self.inner.as_mut().setFirstTranspose(perm);
+        unsafe {
+            trtx_sys::shim::trtx_shuffle_layer_set_first_transpose(
+                self.shim_layer_ptr(),
+                order_arr.as_ptr(),
+            )
+        };
         Ok(())
     }
 
@@ -393,8 +432,12 @@ impl ShuffleLayer<'_> {
         let mut order_arr = [0i32; 8];
         let n = order.len().min(8);
         order_arr[..n].copy_from_slice(&order[..n]);
-        let perm = trtx_sys::nvinfer1::Permutation { order: order_arr };
-        self.inner.as_mut().setSecondTranspose(perm);
+        unsafe {
+            trtx_sys::shim::trtx_shuffle_layer_set_second_transpose(
+                self.shim_layer_ptr(),
+                order_arr.as_ptr(),
+            )
+        };
         Ok(())
     }
 }
@@ -407,26 +450,30 @@ impl ResizeLayer<'_> {
     /// See [nvinfer1::IResizeLayer::setOutputDimensions]
     pub fn set_output_dimensions(&mut self, network: &mut NetworkDefinition, dims: &[i64]) {
         check_network!(network, self);
-        let dims_obj = trtx_sys::Dims::from_slice(dims);
-        self.inner.as_mut().setOutputDimensions(&dims_obj);
+        let td = slice_to_trtx_dims(dims);
+        unsafe {
+            trtx_sys::shim::trtx_resize_layer_set_output_dimensions(self.shim_layer_ptr(), &td)
+        };
     }
 
     /// See [nvinfer1::IResizeLayer::getOutputDimensions]
     pub fn output_dimensions(&self, network: &NetworkDefinition) -> Vec<i64> {
         check_network!(network, self);
-        let d = self.inner.as_ref().getOutputDimensions();
-        d.d[..d.nbDims as usize].to_vec()
+        let d = unsafe {
+            trtx_sys::shim::trtx_resize_layer_get_output_dimensions(self.shim_layer_ptr_const())
+        };
+        trtx_dims_to_vec(d)
     }
 
     /// See [nvinfer1::IResizeLayer::setScales]
     pub fn set_scales(&mut self, network: &mut NetworkDefinition, scales: &[f32]) {
         check_network!(network, self);
-        // SAFETY: `scales.as_ptr()` is valid for `scales.len()` elements. TensorRT copies scale values
-        // into the layer definition during this call (same contract as other INetworkDefinition setters).
         unsafe {
-            self.inner
-                .as_mut()
-                .setScales(scales.as_ptr(), scales.len() as i32);
+            trtx_sys::shim::trtx_resize_layer_set_scales(
+                self.shim_layer_ptr(),
+                scales.as_ptr(),
+                scales.len() as i32,
+            );
         }
     }
 
@@ -435,14 +482,24 @@ impl ResizeLayer<'_> {
     /// Returns `None` if no scales were set or the resize layer is dynamic (per TensorRT).
     pub fn scales(&self, network: &NetworkDefinition) -> Option<Vec<f32>> {
         check_network!(network, self);
-        // SAFETY: TensorRT API allows `size == 0` and `scales == nullptr` to return the scale count only.
-        let n = unsafe { self.inner.as_ref().getScales(0, std::ptr::null_mut()) };
+        let n = unsafe {
+            trtx_sys::shim::trtx_resize_layer_get_scales(
+                self.shim_layer_ptr_const(),
+                0,
+                std::ptr::null_mut(),
+            )
+        };
         if n <= 0 {
             return None;
         }
         let mut buf = vec![0.0_f32; n as usize];
-        // SAFETY: `buf` has length `n` (from `getScales` above); pointer is valid for `n` writes.
-        let n2 = unsafe { self.inner.as_ref().getScales(n, buf.as_mut_ptr()) };
+        let n2 = unsafe {
+            trtx_sys::shim::trtx_resize_layer_get_scales(
+                self.shim_layer_ptr_const(),
+                n,
+                buf.as_mut_ptr(),
+            )
+        };
         if n2 != n {
             return None;
         }
@@ -452,13 +509,17 @@ impl ResizeLayer<'_> {
     /// See [nvinfer1::IResizeLayer::setResizeMode]
     pub fn set_resize_mode(&mut self, network: &mut NetworkDefinition, mode: trtx_sys::ResizeMode) {
         check_network!(network, self);
-        self.inner.as_mut().setResizeMode(mode.into());
+        unsafe {
+            trtx_sys::shim::trtx_resize_layer_set_resize_mode(self.shim_layer_ptr(), mode as i32)
+        };
     }
 
     /// See [nvinfer1::IResizeLayer::getResizeMode]
     pub fn resize_mode(&self, network: &NetworkDefinition) -> trtx_sys::ResizeMode {
         check_network!(network, self);
-        self.inner.as_ref().getResizeMode().into()
+        let raw =
+            unsafe { trtx_sys::shim::trtx_resize_layer_get_resize_mode(self.shim_layer_ptr_const()) };
+        unsafe { std::mem::transmute::<i32, trtx_sys::ResizeMode>(raw) }
     }
 
     /// See [nvinfer1::IResizeLayer::setCoordinateTransformation]
@@ -468,9 +529,12 @@ impl ResizeLayer<'_> {
         transform: trtx_sys::ResizeCoordinateTransformation,
     ) {
         check_network!(network, self);
-        self.inner
-            .as_mut()
-            .setCoordinateTransformation(transform.into());
+        unsafe {
+            trtx_sys::shim::trtx_resize_layer_set_coordinate_transformation(
+                self.shim_layer_ptr(),
+                transform as i32,
+            )
+        };
     }
 
     /// See [nvinfer1::IResizeLayer::getCoordinateTransformation]
@@ -479,7 +543,12 @@ impl ResizeLayer<'_> {
         network: &NetworkDefinition,
     ) -> trtx_sys::ResizeCoordinateTransformation {
         check_network!(network, self);
-        self.inner.as_ref().getCoordinateTransformation().into()
+        let raw = unsafe {
+            trtx_sys::shim::trtx_resize_layer_get_coordinate_transformation(
+                self.shim_layer_ptr_const(),
+            )
+        };
+        unsafe { std::mem::transmute::<i32, trtx_sys::ResizeCoordinateTransformation>(raw) }
     }
 
     /// See [nvinfer1::IResizeLayer::setSelectorForSinglePixel]
@@ -489,9 +558,12 @@ impl ResizeLayer<'_> {
         selector: trtx_sys::ResizeSelector,
     ) {
         check_network!(network, self);
-        self.inner
-            .as_mut()
-            .setSelectorForSinglePixel(selector.into());
+        unsafe {
+            trtx_sys::shim::trtx_resize_layer_set_selector_for_single_pixel(
+                self.shim_layer_ptr(),
+                selector as i32,
+            )
+        };
     }
 
     /// See [nvinfer1::IResizeLayer::getSelectorForSinglePixel]
@@ -500,7 +572,12 @@ impl ResizeLayer<'_> {
         network: &NetworkDefinition,
     ) -> trtx_sys::ResizeSelector {
         check_network!(network, self);
-        self.inner.as_ref().getSelectorForSinglePixel().into()
+        let raw = unsafe {
+            trtx_sys::shim::trtx_resize_layer_get_selector_for_single_pixel(
+                self.shim_layer_ptr_const(),
+            )
+        };
+        unsafe { std::mem::transmute::<i32, trtx_sys::ResizeSelector>(raw) }
     }
 
     /// See [nvinfer1::IResizeLayer::setNearestRounding]
@@ -510,37 +587,52 @@ impl ResizeLayer<'_> {
         mode: trtx_sys::ResizeRoundMode,
     ) {
         check_network!(network, self);
-        self.inner.as_mut().setNearestRounding(mode.into());
+        unsafe {
+            trtx_sys::shim::trtx_resize_layer_set_nearest_rounding(
+                self.shim_layer_ptr(),
+                mode as i32,
+            )
+        };
     }
 
     /// See [nvinfer1::IResizeLayer::getNearestRounding]
     pub fn nearest_rounding(&self, network: &NetworkDefinition) -> trtx_sys::ResizeRoundMode {
         check_network!(network, self);
-        self.inner.as_ref().getNearestRounding().into()
+        let raw = unsafe {
+            trtx_sys::shim::trtx_resize_layer_get_nearest_rounding(self.shim_layer_ptr_const())
+        };
+        unsafe { std::mem::transmute::<i32, trtx_sys::ResizeRoundMode>(raw) }
     }
 
     /// See [nvinfer1::IResizeLayer::setCubicCoeff]
     pub fn set_cubic_coeff(&mut self, network: &mut NetworkDefinition, a: f32) {
         check_network!(network, self);
-        self.inner.as_mut().setCubicCoeff(a);
+        unsafe { trtx_sys::shim::trtx_resize_layer_set_cubic_coeff(self.shim_layer_ptr(), a) };
     }
 
     /// See [nvinfer1::IResizeLayer::getCubicCoeff]
     pub fn cubic_coeff(&self, network: &NetworkDefinition) -> f32 {
         check_network!(network, self);
-        self.inner.as_ref().getCubicCoeff()
+        unsafe { trtx_sys::shim::trtx_resize_layer_get_cubic_coeff(self.shim_layer_ptr_const()) }
     }
 
     /// See [nvinfer1::IResizeLayer::setExcludeOutside]
     pub fn set_exclude_outside(&mut self, network: &mut NetworkDefinition, exclude: bool) {
         check_network!(network, self);
-        self.inner.as_mut().setExcludeOutside(exclude);
+        unsafe {
+            trtx_sys::shim::trtx_resize_layer_set_exclude_outside(
+                self.shim_layer_ptr(),
+                exclude as i32,
+            )
+        };
     }
 
     /// See [nvinfer1::IResizeLayer::getExcludeOutside]
     pub fn exclude_outside(&self, network: &NetworkDefinition) -> bool {
         check_network!(network, self);
-        self.inner.as_ref().getExcludeOutside()
+        unsafe {
+            trtx_sys::shim::trtx_resize_layer_get_exclude_outside(self.shim_layer_ptr_const()) != 0
+        }
     }
 }
 
@@ -548,7 +640,9 @@ impl GatherLayer<'_> {
     /// See [nvinfer1::IGatherLayer::setMode]
     pub fn set_gather_mode(&mut self, network: &mut NetworkDefinition, mode: trtx_sys::GatherMode) {
         check_network!(network, self);
-        self.inner.as_mut().setMode(mode.into());
+        unsafe {
+            trtx_sys::shim::trtx_gather_layer_set_mode(self.shim_layer_ptr(), mode as i32)
+        };
     }
 }
 
@@ -560,12 +654,14 @@ impl<'network> ScatterLayer<'network> {
         mode: trtx_sys::ScatterMode,
     ) {
         check_network!(network, self);
-        self.inner.as_mut().setMode(mode.into());
+        unsafe {
+            trtx_sys::shim::trtx_scatter_layer_set_mode(self.shim_layer_ptr(), mode as i32)
+        };
     }
     /// See [nvinfer1::IScatterLayer::setAxis]
     pub fn set_axis(&mut self, network: &'_ mut NetworkDefinition, axis: i32) {
         check_network!(network, self);
-        self.inner.as_mut().setAxis(axis);
+        unsafe { trtx_sys::shim::trtx_scatter_layer_set_axis(self.shim_layer_ptr(), axis) };
     }
 }
 
@@ -573,25 +669,34 @@ impl<'network> ConvolutionLayer<'network> {
     /// See [nvinfer1::IConvolutionLayer::setStrideNd]
     pub fn set_stride(&mut self, network: &mut NetworkDefinition, stride: &[i64; 2]) {
         check_network!(network, self);
-        let dims_obj = trtx_sys::Dims::from_slice(stride);
-        self.inner.as_mut().setStrideNd(&dims_obj);
+        let td = slice_to_trtx_dims(stride);
+        unsafe { trtx_sys::shim::trtx_convolution_layer_set_stride_nd(self.shim_layer_ptr(), &td) };
     }
     /// See [nvinfer1::IConvolutionLayer::setPaddingNd]
     pub fn set_padding(&mut self, network: &mut NetworkDefinition, padding: &[i64; 2]) {
         check_network!(network, self);
-        let dims_obj = trtx_sys::Dims::from_slice(padding);
-        self.inner.as_mut().setPaddingNd(&dims_obj);
+        let td = slice_to_trtx_dims(padding);
+        unsafe {
+            trtx_sys::shim::trtx_convolution_layer_set_padding_nd(self.shim_layer_ptr(), &td)
+        };
     }
     /// See [nvinfer1::IConvolutionLayer::setDilationNd]
     pub fn set_dilation(&mut self, network: &mut NetworkDefinition, dilation: &[i64; 2]) {
         check_network!(network, self);
-        let dims_obj = trtx_sys::Dims::from_slice(dilation);
-        self.inner.as_mut().setDilationNd(&dims_obj);
+        let td = slice_to_trtx_dims(dilation);
+        unsafe {
+            trtx_sys::shim::trtx_convolution_layer_set_dilation_nd(self.shim_layer_ptr(), &td)
+        };
     }
     /// See [nvinfer1::IConvolutionLayer::setNbGroups]
     pub fn set_num_groups(&mut self, network: &mut NetworkDefinition, num_groups: i64) {
         check_network!(network, self);
-        self.inner.as_mut().setNbGroups(num_groups);
+        unsafe {
+            trtx_sys::shim::trtx_convolution_layer_set_nb_groups(
+                self.shim_layer_ptr(),
+                num_groups,
+            )
+        };
     }
 }
 
@@ -599,8 +704,10 @@ impl<'network> DeconvolutionLayer<'network> {
     /// See [nvinfer1::IDeconvolutionLayer::setStrideNd]
     pub fn set_stride(&mut self, network: &mut NetworkDefinition, stride: &[i64; 2]) -> Result<()> {
         check_network!(network, self);
-        let dims_obj = trtx_sys::Dims::from_slice(stride);
-        self.inner.as_mut().setStrideNd(&dims_obj);
+        let td = slice_to_trtx_dims(stride);
+        unsafe {
+            trtx_sys::shim::trtx_deconvolution_layer_set_stride_nd(self.shim_layer_ptr(), &td)
+        };
         Ok(())
     }
 
@@ -614,8 +721,10 @@ impl<'network> DeconvolutionLayer<'network> {
         padding: &[i64; 2],
     ) -> Result<()> {
         check_network!(network, self);
-        let dims_obj = trtx_sys::Dims::from_slice(padding);
-        self.inner.as_mut().setPrePadding(&dims_obj);
+        let td = slice_to_trtx_dims(padding);
+        unsafe {
+            trtx_sys::shim::trtx_deconvolution_layer_set_pre_padding(self.shim_layer_ptr(), &td)
+        };
         Ok(())
     }
     /// Set post-padding (trim this many elements at the end of each spatial dimension of the output).
@@ -628,8 +737,10 @@ impl<'network> DeconvolutionLayer<'network> {
         padding: &[i64; 2],
     ) -> Result<()> {
         check_network!(network, self);
-        let dims_obj = trtx_sys::Dims::from_slice(padding);
-        self.inner.as_mut().setPostPadding(&dims_obj);
+        let td = slice_to_trtx_dims(padding);
+        unsafe {
+            trtx_sys::shim::trtx_deconvolution_layer_set_post_padding(self.shim_layer_ptr(), &td)
+        };
         Ok(())
     }
 
@@ -640,8 +751,10 @@ impl<'network> DeconvolutionLayer<'network> {
         dilation: &[i64; 2],
     ) -> Result<()> {
         check_network!(network, self);
-        let dims_obj = trtx_sys::Dims::from_slice(dilation);
-        self.inner.as_mut().setDilationNd(&dims_obj);
+        let td = slice_to_trtx_dims(dilation);
+        unsafe {
+            trtx_sys::shim::trtx_deconvolution_layer_set_dilation_nd(self.shim_layer_ptr(), &td)
+        };
         Ok(())
     }
 
@@ -652,7 +765,12 @@ impl<'network> DeconvolutionLayer<'network> {
         num_groups: i64,
     ) -> Result<()> {
         check_network!(network, self);
-        self.inner.as_mut().setNbGroups(num_groups);
+        unsafe {
+            trtx_sys::shim::trtx_deconvolution_layer_set_nb_groups(
+                self.shim_layer_ptr(),
+                num_groups,
+            )
+        };
         Ok(())
     }
 }
@@ -665,25 +783,40 @@ impl<'network> PoolingLayer<'network> {
         pooling_type: trtx_sys::PoolingType,
     ) {
         check_network!(network, self);
-        self.inner.as_mut().setPoolingType(pooling_type.into());
+        unsafe {
+            trtx_sys::shim::trtx_pooling_layer_set_pooling_type(
+                self.shim_layer_ptr(),
+                pooling_type as i32,
+            )
+        };
     }
 
     /// See [nvinfer1::IPoolingLayer::getPoolingType]
     pub fn pooling_type(&self, network: &NetworkDefinition) -> trtx_sys::PoolingType {
         check_network!(network, self);
-        self.inner.as_ref().getPoolingType().into()
+        let raw = unsafe {
+            trtx_sys::shim::trtx_pooling_layer_get_pooling_type(self.shim_layer_ptr_const())
+        };
+        unsafe { std::mem::transmute::<i32, trtx_sys::PoolingType>(raw) }
     }
 
     /// See [nvinfer1::IPoolingLayer::setBlendFactor]
     pub fn set_blend_factor(&mut self, network: &mut NetworkDefinition, blend_factor: f32) {
         check_network!(network, self);
-        self.inner.as_mut().setBlendFactor(blend_factor);
+        unsafe {
+            trtx_sys::shim::trtx_pooling_layer_set_blend_factor(
+                self.shim_layer_ptr(),
+                blend_factor,
+            )
+        };
     }
 
     /// See [nvinfer1::IPoolingLayer::getBlendFactor]
     pub fn blend_factor(&self, network: &NetworkDefinition) -> f32 {
         check_network!(network, self);
-        self.inner.as_ref().getBlendFactor()
+        unsafe {
+            trtx_sys::shim::trtx_pooling_layer_get_blend_factor(self.shim_layer_ptr_const())
+        }
     }
 
     /// See [nvinfer1::IPoolingLayer::setAverageCountExcludesPadding]
@@ -693,43 +826,52 @@ impl<'network> PoolingLayer<'network> {
         exclusive: bool,
     ) {
         check_network!(network, self);
-        self.inner
-            .as_mut()
-            .setAverageCountExcludesPadding(exclusive);
+        unsafe {
+            trtx_sys::shim::trtx_pooling_layer_set_average_count_excludes_padding(
+                self.shim_layer_ptr(),
+                exclusive as i32,
+            )
+        };
     }
 
     /// See [nvinfer1::IPoolingLayer::getAverageCountExcludesPadding]
     pub fn average_count_excludes_padding(&self, network: &NetworkDefinition) -> bool {
         check_network!(network, self);
-        self.inner.as_ref().getAverageCountExcludesPadding()
+        unsafe {
+            trtx_sys::shim::trtx_pooling_layer_get_average_count_excludes_padding(
+                self.shim_layer_ptr_const(),
+            ) != 0
+        }
     }
 
     /// See [nvinfer1::IPoolingLayer::setPrePadding]
     pub fn set_pre_padding(&mut self, network: &mut NetworkDefinition, padding: &[i64]) {
         check_network!(network, self);
-        let dims_obj = trtx_sys::Dims::from_slice(padding);
-        self.inner.as_mut().setPrePadding(&dims_obj);
+        let td = slice_to_trtx_dims(padding);
+        unsafe { trtx_sys::shim::trtx_pooling_layer_set_pre_padding(self.shim_layer_ptr(), &td) };
     }
 
     /// See [nvinfer1::IPoolingLayer::getPrePadding]
     pub fn pre_padding(&self, network: &NetworkDefinition) -> Vec<i64> {
         check_network!(network, self);
-        let d = self.inner.as_ref().getPrePadding();
-        d.d[..d.nbDims as usize].to_vec()
+        trtx_dims_to_vec(unsafe {
+            trtx_sys::shim::trtx_pooling_layer_get_pre_padding(self.shim_layer_ptr_const())
+        })
     }
 
     /// See [nvinfer1::IPoolingLayer::setPostPadding]
     pub fn set_post_padding(&mut self, network: &mut NetworkDefinition, padding: &[i64]) {
         check_network!(network, self);
-        let dims_obj = trtx_sys::Dims::from_slice(padding);
-        self.inner.as_mut().setPostPadding(&dims_obj);
+        let td = slice_to_trtx_dims(padding);
+        unsafe { trtx_sys::shim::trtx_pooling_layer_set_post_padding(self.shim_layer_ptr(), &td) };
     }
 
     /// See [nvinfer1::IPoolingLayer::getPostPadding]
     pub fn post_padding(&self, network: &NetworkDefinition) -> Vec<i64> {
         check_network!(network, self);
-        let d = self.inner.as_ref().getPostPadding();
-        d.d[..d.nbDims as usize].to_vec()
+        trtx_dims_to_vec(unsafe {
+            trtx_sys::shim::trtx_pooling_layer_get_post_padding(self.shim_layer_ptr_const())
+        })
     }
 
     /// See [nvinfer1::IPoolingLayer::setPaddingMode]
@@ -739,55 +881,68 @@ impl<'network> PoolingLayer<'network> {
         padding_mode: trtx_sys::PaddingMode,
     ) {
         check_network!(network, self);
-        self.inner.as_mut().setPaddingMode(padding_mode.into());
+        unsafe {
+            trtx_sys::shim::trtx_pooling_layer_set_padding_mode(
+                self.shim_layer_ptr(),
+                padding_mode as i32,
+            )
+        };
     }
 
     /// See [nvinfer1::IPoolingLayer::getPaddingMode]
     pub fn padding_mode(&self, network: &NetworkDefinition) -> trtx_sys::PaddingMode {
         check_network!(network, self);
-        self.inner.as_ref().getPaddingMode().into()
+        let raw = unsafe {
+            trtx_sys::shim::trtx_pooling_layer_get_padding_mode(self.shim_layer_ptr_const())
+        };
+        unsafe { std::mem::transmute::<i32, trtx_sys::PaddingMode>(raw) }
     }
 
     /// See [nvinfer1::IPoolingLayer::setWindowSizeNd]
     pub fn set_window_size_nd(&mut self, network: &mut NetworkDefinition, window_size: &[i64]) {
         check_network!(network, self);
-        let dims_obj = trtx_sys::Dims::from_slice(window_size);
-        self.inner.as_mut().setWindowSizeNd(&dims_obj);
+        let td = slice_to_trtx_dims(window_size);
+        unsafe {
+            trtx_sys::shim::trtx_pooling_layer_set_window_size_nd(self.shim_layer_ptr(), &td)
+        };
     }
 
     /// See [nvinfer1::IPoolingLayer::getWindowSizeNd]
     pub fn window_size_nd(&self, network: &NetworkDefinition) -> Vec<i64> {
         check_network!(network, self);
-        let d = self.inner.as_ref().getWindowSizeNd();
-        d.d[..d.nbDims as usize].to_vec()
+        trtx_dims_to_vec(unsafe {
+            trtx_sys::shim::trtx_pooling_layer_get_window_size_nd(self.shim_layer_ptr_const())
+        })
     }
 
     /// See [nvinfer1::IPoolingLayer::setStrideNd]
     pub fn set_stride_nd(&mut self, network: &mut NetworkDefinition, stride: &[i64]) {
         check_network!(network, self);
-        let dims_obj = trtx_sys::Dims::from_slice(stride);
-        self.inner.as_mut().setStrideNd(&dims_obj);
+        let td = slice_to_trtx_dims(stride);
+        unsafe { trtx_sys::shim::trtx_pooling_layer_set_stride_nd(self.shim_layer_ptr(), &td) };
     }
 
     /// See [nvinfer1::IPoolingLayer::getStrideNd]
     pub fn stride_nd(&self, network: &NetworkDefinition) -> Vec<i64> {
         check_network!(network, self);
-        let d = self.inner.as_ref().getStrideNd();
-        d.d[..d.nbDims as usize].to_vec()
+        trtx_dims_to_vec(unsafe {
+            trtx_sys::shim::trtx_pooling_layer_get_stride_nd(self.shim_layer_ptr_const())
+        })
     }
 
     /// See [nvinfer1::IPoolingLayer::setPaddingNd]
     pub fn set_padding_nd(&mut self, network: &mut NetworkDefinition, padding: &[i64]) {
         check_network!(network, self);
-        let dims_obj = trtx_sys::Dims::from_slice(padding);
-        self.inner.as_mut().setPaddingNd(&dims_obj);
+        let td = slice_to_trtx_dims(padding);
+        unsafe { trtx_sys::shim::trtx_pooling_layer_set_padding_nd(self.shim_layer_ptr(), &td) };
     }
 
     /// See [nvinfer1::IPoolingLayer::getPaddingNd]
     pub fn padding_nd(&self, network: &NetworkDefinition) -> Vec<i64> {
         check_network!(network, self);
-        let d = self.inner.as_ref().getPaddingNd();
-        d.d[..d.nbDims as usize].to_vec()
+        trtx_dims_to_vec(unsafe {
+            trtx_sys::shim::trtx_pooling_layer_get_padding_nd(self.shim_layer_ptr_const())
+        })
     }
 }
 
@@ -795,62 +950,100 @@ impl<'network> DynamicQuantizeLayer<'network> {
     /// See [nvinfer1::IDynamicQuantizeLayer::setAxis]
     pub fn set_axis(&mut self, network: &mut NetworkDefinition, axis: i32) {
         check_network!(network, self);
-        self.inner.as_mut().setAxis(axis);
+        unsafe {
+            trtx_sys::shim::trtx_dynamic_quantize_layer_set_axis(self.shim_layer_ptr(), axis)
+        };
     }
 
     /// See [nvinfer1::IDynamicQuantizeLayer::getAxis]
     pub fn axis(&self, network: &NetworkDefinition) -> i32 {
         check_network!(network, self);
-        self.inner.getAxis()
+        unsafe {
+            trtx_sys::shim::trtx_dynamic_quantize_layer_get_axis(self.shim_layer_ptr_const())
+        }
     }
 
     /// See [nvinfer1::IDynamicQuantizeLayer::setBlockShape]
     pub fn set_block_shape(&mut self, network: &mut NetworkDefinition, block_shape: &[i64]) {
         check_network!(network, self);
-        let dims = Dims64::from_slice(block_shape);
-        self.inner.as_mut().setBlockShape(&dims);
+        let td = slice_to_trtx_dims(block_shape);
+        unsafe {
+            trtx_sys::shim::trtx_dynamic_quantize_layer_set_block_shape(
+                self.shim_layer_ptr(),
+                &td,
+            )
+        };
     }
 
     /// See [nvinfer1::IDynamicQuantizeLayer::getBlockShape]
     pub fn block_shape(&self, network: &NetworkDefinition) -> Dims64 {
         check_network!(network, self);
-        self.inner.getBlockShape()
+        let td = unsafe {
+            trtx_sys::shim::trtx_dynamic_quantize_layer_get_block_shape(self.shim_layer_ptr_const())
+        };
+        Dims64 {
+            nbDims: td.nb_dims,
+            d: td.d,
+        }
     }
 
     /// See [nvinfer1::IDynamicQuantizeLayer::setBlockSize]
     pub fn set_block_size(&mut self, network: &mut NetworkDefinition, size: i32) {
         check_network!(network, self);
-        self.inner.as_mut().setBlockSize(size);
+        unsafe {
+            trtx_sys::shim::trtx_dynamic_quantize_layer_set_block_size(
+                self.shim_layer_ptr(),
+                size,
+            )
+        };
     }
 
     /// See [nvinfer1::IDynamicQuantizeLayer::getBlockSize]
     pub fn block_size(&self, network: &NetworkDefinition) -> i32 {
         check_network!(network, self);
-        self.inner.getBlockSize()
+        unsafe {
+            trtx_sys::shim::trtx_dynamic_quantize_layer_get_block_size(self.shim_layer_ptr_const())
+        }
     }
 
     /// See [nvinfer1::IDynamicQuantizeLayer::setToType]
     pub fn set_to_type(&mut self, network: &mut NetworkDefinition, to_type: DataType) {
         check_network!(network, self);
-        self.inner.as_mut().setToType(to_type.into());
+        unsafe {
+            trtx_sys::shim::trtx_dynamic_quantize_layer_set_to_type(
+                self.shim_layer_ptr(),
+                to_type as i32,
+            )
+        };
     }
 
     /// See [nvinfer1::IDynamicQuantizeLayer::getToType]
     pub fn to_type(&self, network: &NetworkDefinition) -> DataType {
         check_network!(network, self);
-        self.inner.getToType().into()
+        let raw = unsafe {
+            trtx_sys::shim::trtx_dynamic_quantize_layer_get_to_type(self.shim_layer_ptr_const())
+        };
+        unsafe { std::mem::transmute::<i32, DataType>(raw) }
     }
 
     /// See [nvinfer1::IDynamicQuantizeLayer::setScaleType]
     pub fn set_scale_type(&mut self, network: &mut NetworkDefinition, scale_type: DataType) {
         check_network!(network, self);
-        self.inner.as_mut().setScaleType(scale_type.into());
+        unsafe {
+            trtx_sys::shim::trtx_dynamic_quantize_layer_set_scale_type(
+                self.shim_layer_ptr(),
+                scale_type as i32,
+            )
+        };
     }
 
     /// See [nvinfer1::IDynamicQuantizeLayer::getScaleType]
     pub fn scale_type(&self, network: &NetworkDefinition) -> DataType {
         check_network!(network, self);
-        self.inner.getScaleType().into()
+        let raw = unsafe {
+            trtx_sys::shim::trtx_dynamic_quantize_layer_get_scale_type(self.shim_layer_ptr_const())
+        };
+        unsafe { std::mem::transmute::<i32, DataType>(raw) }
     }
 }
 
@@ -858,13 +1051,13 @@ impl<'network> QuantizeLayer<'network> {
     /// See [nvinfer1::IQuantizeLayer::setAxis]
     pub fn set_axis(&mut self, network: &mut NetworkDefinition, axis: i32) {
         check_network!(network, self);
-        self.inner.as_mut().setAxis(axis);
+        unsafe { trtx_sys::shim::trtx_quantize_layer_set_axis(self.shim_layer_ptr(), axis) };
     }
 
     /// See [nvinfer1::IQuantizeLayer::getAxis]
     pub fn axis(&self, network: &NetworkDefinition) -> i32 {
         check_network!(network, self);
-        self.inner.getAxis()
+        unsafe { trtx_sys::shim::trtx_quantize_layer_get_axis(self.shim_layer_ptr_const()) }
     }
 
     /// See [nvinfer1::IQuantizeLayer::setBlockShape]
@@ -874,29 +1067,48 @@ impl<'network> QuantizeLayer<'network> {
         block_shape: &[i64],
     ) -> Result<()> {
         check_network!(network, self);
-        let dims = Dims64::from_slice(block_shape);
-        self.inner
-            .as_mut()
-            .setBlockShape(&dims)
-            .ok_or_err(PropertySetAttempt::QuantizeLayerBlockShape)
+        let td = slice_to_trtx_dims(block_shape);
+        let ok = unsafe {
+            trtx_sys::shim::trtx_quantize_layer_set_block_shape(self.shim_layer_ptr(), &td)
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(Error::FailedToSetProperty(
+                PropertySetAttempt::QuantizeLayerBlockShape,
+            ))
+        }
     }
 
     /// See [nvinfer1::IQuantizeLayer::getBlockShape]
     pub fn block_shape(&self, network: &NetworkDefinition) -> Dims64 {
         check_network!(network, self);
-        self.inner.getBlockShape()
+        let td = unsafe {
+            trtx_sys::shim::trtx_quantize_layer_get_block_shape(self.shim_layer_ptr_const())
+        };
+        Dims64 {
+            nbDims: td.nb_dims,
+            d: td.d,
+        }
     }
 
     /// See [nvinfer1::IQuantizeLayer::setToType]
     pub fn set_to_type(&mut self, network: &mut NetworkDefinition, to_type: DataType) {
         check_network!(network, self);
-        self.inner.as_mut().setToType(to_type.into());
+        unsafe {
+            trtx_sys::shim::trtx_quantize_layer_set_to_type(
+                self.shim_layer_ptr(),
+                to_type as i32,
+            )
+        };
     }
 
     /// See [nvinfer1::IQuantizeLayer::getToType]
     pub fn to_type(&self, network: &NetworkDefinition) -> DataType {
         check_network!(network, self);
-        self.inner.getToType().into()
+        let raw =
+            unsafe { trtx_sys::shim::trtx_quantize_layer_get_to_type(self.shim_layer_ptr_const()) };
+        unsafe { std::mem::transmute::<i32, DataType>(raw) }
     }
 }
 
@@ -904,13 +1116,13 @@ impl<'network> DequantizeLayer<'network> {
     /// See [nvinfer1::IDequantizeLayer::setAxis]
     pub fn set_axis(&mut self, network: &mut NetworkDefinition, axis: i32) {
         check_network!(network, self);
-        self.inner.as_mut().setAxis(axis);
+        unsafe { trtx_sys::shim::trtx_dequantize_layer_set_axis(self.shim_layer_ptr(), axis) };
     }
 
     /// See [nvinfer1::IDequantizeLayer::getAxis]
     pub fn axis(&self, network: &NetworkDefinition) -> i32 {
         check_network!(network, self);
-        self.inner.getAxis()
+        unsafe { trtx_sys::shim::trtx_dequantize_layer_get_axis(self.shim_layer_ptr_const()) }
     }
 
     /// See [nvinfer1::IDequantizeLayer::setBlockShape]
@@ -920,29 +1132,49 @@ impl<'network> DequantizeLayer<'network> {
         block_shape: &[i64],
     ) -> Result<()> {
         check_network!(network, self);
-        let dims = Dims64::from_slice(block_shape);
-        self.inner
-            .as_mut()
-            .setBlockShape(&dims)
-            .ok_or_err(PropertySetAttempt::DequantizeLayerBlockShape)
+        let td = slice_to_trtx_dims(block_shape);
+        let ok = unsafe {
+            trtx_sys::shim::trtx_dequantize_layer_set_block_shape(self.shim_layer_ptr(), &td)
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(Error::FailedToSetProperty(
+                PropertySetAttempt::DequantizeLayerBlockShape,
+            ))
+        }
     }
 
     /// See [nvinfer1::IDequantizeLayer::getBlockShape]
     pub fn block_shape(&self, network: &NetworkDefinition) -> Dims64 {
         check_network!(network, self);
-        self.inner.getBlockShape()
+        let td = unsafe {
+            trtx_sys::shim::trtx_dequantize_layer_get_block_shape(self.shim_layer_ptr_const())
+        };
+        Dims64 {
+            nbDims: td.nb_dims,
+            d: td.d,
+        }
     }
 
     /// See [nvinfer1::IDequantizeLayer::setToType]
     pub fn set_to_type(&mut self, network: &mut NetworkDefinition, to_type: DataType) {
         check_network!(network, self);
-        self.inner.as_mut().setToType(to_type.into());
+        unsafe {
+            trtx_sys::shim::trtx_dequantize_layer_set_to_type(
+                self.shim_layer_ptr(),
+                to_type as i32,
+            )
+        };
     }
 
     /// See [nvinfer1::IDequantizeLayer::getToType]
     pub fn to_type(&self, network: &NetworkDefinition) -> DataType {
         check_network!(network, self);
-        self.inner.getToType().into()
+        let raw = unsafe {
+            trtx_sys::shim::trtx_dequantize_layer_get_to_type(self.shim_layer_ptr_const())
+        };
+        unsafe { std::mem::transmute::<i32, DataType>(raw) }
     }
 }
 
@@ -950,19 +1182,25 @@ impl ConcatenationLayer<'_> {
     /// See [nvinfer1::IConcatenationLayer::setAxis]
     pub fn set_axis(&mut self, network: &mut NetworkDefinition, axis: i32) {
         check_network!(network, self);
-        self.inner.as_mut().setAxis(axis);
+        unsafe {
+            trtx_sys::shim::trtx_concatenation_layer_set_axis(self.shim_layer_ptr(), axis)
+        };
     }
 }
 impl NormalizationLayer<'_> {
     /// See [nvinfer1::INormalizationLayer::setEpsilon]
     pub fn set_epsilon(&mut self, network: &mut NetworkDefinition, eps: f32) {
         check_network!(network, self);
-        self.inner.as_mut().setEpsilon(eps);
+        unsafe {
+            trtx_sys::shim::trtx_normalization_layer_set_epsilon(self.shim_layer_ptr(), eps)
+        };
     }
     /// See [nvinfer1::INormalizationLayer::getEpsilon]
     pub fn epsilon(&self, network: &NetworkDefinition) -> f32 {
         check_network!(network, self);
-        self.inner.as_ref().getEpsilon()
+        unsafe {
+            trtx_sys::shim::trtx_normalization_layer_get_epsilon(self.shim_layer_ptr_const())
+        }
     }
 
     #[deprecated = "use epsilon instead"]
@@ -972,12 +1210,17 @@ impl NormalizationLayer<'_> {
     /// See [nvinfer1::INormalizationLayer::setAxes]
     pub fn set_axes(&mut self, network: &mut NetworkDefinition, axes: crate::Axes) {
         check_network!(network, self);
-        self.inner.as_mut().setAxes(axes.to_bits());
+        unsafe {
+            trtx_sys::shim::trtx_normalization_layer_set_axes(self.shim_layer_ptr(), axes.to_bits())
+        };
     }
     /// See [nvinfer1::INormalizationLayer::getAxes]
     pub fn axes(&self, network: &NetworkDefinition) -> crate::Axes {
         check_network!(network, self);
-        crate::Axes::from_bits(self.inner.as_ref().getAxes())
+        let bits = unsafe {
+            trtx_sys::shim::trtx_normalization_layer_get_axes(self.shim_layer_ptr_const())
+        };
+        crate::Axes::from_bits(bits)
     }
 
     #[deprecated = "use axes instead"]
@@ -987,12 +1230,16 @@ impl NormalizationLayer<'_> {
     /// See [nvinfer1::INormalizationLayer::setNbGroups]
     pub fn set_num_groups(&mut self, network: &mut NetworkDefinition, groups: i64) {
         check_network!(network, self);
-        self.inner.as_mut().setNbGroups(groups);
+        unsafe {
+            trtx_sys::shim::trtx_normalization_layer_set_nb_groups(self.shim_layer_ptr(), groups)
+        };
     }
     /// See [nvinfer1::INormalizationLayer::getNbGroups]
     pub fn num_groups(&self, network: &NetworkDefinition) -> i64 {
         check_network!(network, self);
-        self.inner.as_ref().getNbGroups()
+        unsafe {
+            trtx_sys::shim::trtx_normalization_layer_get_nb_groups(self.shim_layer_ptr_const())
+        }
     }
 
     #[deprecated = "use num_groups instead"]
@@ -1006,12 +1253,18 @@ impl NormalizationLayer<'_> {
 
     pub fn is_v2(&self, network: &NetworkDefinition) -> bool {
         check_network!(network, self);
-        self.inner.as_ref().isV2()
+        unsafe {
+            trtx_sys::shim::trtx_normalization_layer_is_v2(self.shim_layer_ptr_const()) != 0
+        }
     }
 }
 
 #[cfg(feature = "v_1_4")]
 impl MoELayer<'_> {
+    fn tensor_shim(t: &Tensor) -> *mut trtx_sys::shim::TrtxTensor {
+        t.inner as *mut trtx_sys::shim::TrtxTensor
+    }
+
     /// See [`trtx_sys::nvinfer1::IMoELayer::setGatedWeights`].
     pub fn set_gated_weights(
         &mut self,
@@ -1025,12 +1278,15 @@ impl MoELayer<'_> {
         check_network!(network, fc_gate_weights);
         check_network!(network, fc_up_weights);
         check_network!(network, fc_down_weights);
-        self.inner.as_mut().setGatedWeights(
-            fc_gate_weights.pin_mut(),
-            fc_up_weights.pin_mut(),
-            fc_down_weights.pin_mut(),
-            activation_type.into(),
-        );
+        unsafe {
+            trtx_sys::shim::trtx_moe_layer_set_gated_weights(
+                self.shim_layer_ptr(),
+                Self::tensor_shim(fc_gate_weights),
+                Self::tensor_shim(fc_up_weights),
+                Self::tensor_shim(fc_down_weights),
+                activation_type as i32,
+            )
+        };
         Ok(())
     }
 
@@ -1046,11 +1302,14 @@ impl MoELayer<'_> {
         check_network!(network, fc_gate_biases);
         check_network!(network, fc_up_biases);
         check_network!(network, fc_down_biases);
-        self.inner.as_mut().setGatedBiases(
-            fc_gate_biases.pin_mut(),
-            fc_up_biases.pin_mut(),
-            fc_down_biases.pin_mut(),
-        );
+        unsafe {
+            trtx_sys::shim::trtx_moe_layer_set_gated_biases(
+                self.shim_layer_ptr(),
+                Self::tensor_shim(fc_gate_biases),
+                Self::tensor_shim(fc_up_biases),
+                Self::tensor_shim(fc_down_biases),
+            )
+        };
         Ok(())
     }
 
@@ -1061,16 +1320,21 @@ impl MoELayer<'_> {
         activation_type: MoEActType,
     ) -> Result<()> {
         check_network!(network, self);
-        self.inner
-            .as_mut()
-            .setActivationType(activation_type.into());
+        unsafe {
+            trtx_sys::shim::trtx_moe_layer_set_activation_type(
+                self.shim_layer_ptr(),
+                activation_type as i32,
+            )
+        };
         Ok(())
     }
 
     /// See [`trtx_sys::nvinfer1::IMoELayer::getActivationType`].
     pub fn activation_type(&self, network: &NetworkDefinition) -> MoEActType {
         check_network!(network, self);
-        self.inner.as_ref().getActivationType().into()
+        let raw =
+            unsafe { trtx_sys::shim::trtx_moe_layer_get_activation_type(self.shim_layer_ptr_const()) };
+        unsafe { std::mem::transmute::<i32, MoEActType>(raw) }
     }
 
     /// See [`trtx_sys::nvinfer1::IMoELayer::setQuantizationStatic`].
@@ -1082,9 +1346,13 @@ impl MoELayer<'_> {
     ) -> Result<()> {
         check_network!(network, self);
         check_network!(network, fc_down_activation_scale);
-        self.inner
-            .as_mut()
-            .setQuantizationStatic(fc_down_activation_scale.pin_mut(), data_type.into());
+        unsafe {
+            trtx_sys::shim::trtx_moe_layer_set_quantization_static(
+                self.shim_layer_ptr(),
+                Self::tensor_shim(fc_down_activation_scale),
+                data_type as i32,
+            )
+        };
         Ok(())
     }
 
@@ -1099,13 +1367,16 @@ impl MoELayer<'_> {
     ) -> Result<()> {
         check_network!(network, self);
         check_network!(network, fc_down_activation_dbl_q_scale);
-        let block = trtx_sys::Dims::from_slice(block_shape);
-        self.inner.as_mut().setQuantizationDynamicDblQ(
-            fc_down_activation_dbl_q_scale.pin_mut(),
-            data_type.into(),
-            &block,
-            dyn_q_output_scale_type.into(),
-        );
+        let td = slice_to_trtx_dims(block_shape);
+        unsafe {
+            trtx_sys::shim::trtx_moe_layer_set_quantization_dynamic_dbl_q(
+                self.shim_layer_ptr(),
+                Self::tensor_shim(fc_down_activation_dbl_q_scale),
+                data_type as i32,
+                &td,
+                dyn_q_output_scale_type as i32,
+            )
+        };
         Ok(())
     }
 
@@ -1116,14 +1387,22 @@ impl MoELayer<'_> {
         type_: DataType,
     ) -> Result<()> {
         check_network!(network, self);
-        self.inner.as_mut().setQuantizationToType(type_.into());
+        unsafe {
+            trtx_sys::shim::trtx_moe_layer_set_quantization_to_type(
+                self.shim_layer_ptr(),
+                type_ as i32,
+            )
+        };
         Ok(())
     }
 
     /// See [`trtx_sys::nvinfer1::IMoELayer::getQuantizationToType`].
     pub fn quantization_to_type(&self, network: &NetworkDefinition) -> DataType {
         check_network!(network, self);
-        self.inner.as_ref().getQuantizationToType().into()
+        let raw = unsafe {
+            trtx_sys::shim::trtx_moe_layer_get_quantization_to_type(self.shim_layer_ptr_const())
+        };
+        unsafe { std::mem::transmute::<i32, DataType>(raw) }
     }
 
     /// See [`trtx_sys::nvinfer1::IMoELayer::setQuantizationBlockShape`].
@@ -1133,16 +1412,22 @@ impl MoELayer<'_> {
         block_shape: &[i64],
     ) -> Result<()> {
         check_network!(network, self);
-        let block = trtx_sys::Dims::from_slice(block_shape);
-        self.inner.as_mut().setQuantizationBlockShape(&block);
+        let td = slice_to_trtx_dims(block_shape);
+        unsafe {
+            trtx_sys::shim::trtx_moe_layer_set_quantization_block_shape(
+                self.shim_layer_ptr(),
+                &td,
+            )
+        };
         Ok(())
     }
 
     /// See [`trtx_sys::nvinfer1::IMoELayer::getQuantizationBlockShape`].
     pub fn quantization_block_shape(&self, network: &NetworkDefinition) -> Vec<i64> {
         check_network!(network, self);
-        let d = self.inner.as_ref().getQuantizationBlockShape();
-        d.d[..d.nbDims as usize].to_vec()
+        trtx_dims_to_vec(unsafe {
+            trtx_sys::shim::trtx_moe_layer_get_quantization_block_shape(self.shim_layer_ptr_const())
+        })
     }
 
     /// See [`trtx_sys::nvinfer1::IMoELayer::setDynQOutputScaleType`].
@@ -1152,14 +1437,22 @@ impl MoELayer<'_> {
         type_: DataType,
     ) -> Result<()> {
         check_network!(network, self);
-        self.inner.as_mut().setDynQOutputScaleType(type_.into());
+        unsafe {
+            trtx_sys::shim::trtx_moe_layer_set_dyn_q_output_scale_type(
+                self.shim_layer_ptr(),
+                type_ as i32,
+            )
+        };
         Ok(())
     }
 
     /// See [`trtx_sys::nvinfer1::IMoELayer::getDynQOutputScaleType`].
     pub fn dyn_q_output_scale_type(&self, network: &NetworkDefinition) -> DataType {
         check_network!(network, self);
-        self.inner.as_ref().getDynQOutputScaleType().into()
+        let raw = unsafe {
+            trtx_sys::shim::trtx_moe_layer_get_dyn_q_output_scale_type(self.shim_layer_ptr_const())
+        };
+        unsafe { std::mem::transmute::<i32, DataType>(raw) }
     }
 
     /// See [`trtx_sys::nvinfer1::IMoELayer::setSwigluParams`].
@@ -1171,7 +1464,14 @@ impl MoELayer<'_> {
         beta: f32,
     ) -> Result<()> {
         check_network!(network, self);
-        self.inner.as_mut().setSwigluParams(limit, alpha, beta);
+        unsafe {
+            trtx_sys::shim::trtx_moe_layer_set_swiglu_params(
+                self.shim_layer_ptr(),
+                limit,
+                alpha,
+                beta,
+            )
+        };
         Ok(())
     }
 
@@ -1182,14 +1482,18 @@ impl MoELayer<'_> {
         limit: f32,
     ) -> Result<()> {
         check_network!(network, self);
-        self.inner.as_mut().setSwigluParamLimit(limit);
+        unsafe {
+            trtx_sys::shim::trtx_moe_layer_set_swiglu_param_limit(self.shim_layer_ptr(), limit)
+        };
         Ok(())
     }
 
     /// See [`trtx_sys::nvinfer1::IMoELayer::getSwigluParamLimit`].
     pub fn swiglu_param_limit(&self, network: &NetworkDefinition) -> f32 {
         check_network!(network, self);
-        self.inner.as_ref().getSwigluParamLimit()
+        unsafe {
+            trtx_sys::shim::trtx_moe_layer_get_swiglu_param_limit(self.shim_layer_ptr_const())
+        }
     }
 
     /// See [`trtx_sys::nvinfer1::IMoELayer::setSwigluParamAlpha`].
@@ -1199,14 +1503,18 @@ impl MoELayer<'_> {
         alpha: f32,
     ) -> Result<()> {
         check_network!(network, self);
-        self.inner.as_mut().setSwigluParamAlpha(alpha);
+        unsafe {
+            trtx_sys::shim::trtx_moe_layer_set_swiglu_param_alpha(self.shim_layer_ptr(), alpha)
+        };
         Ok(())
     }
 
     /// See [`trtx_sys::nvinfer1::IMoELayer::getSwigluParamAlpha`].
     pub fn swiglu_param_alpha(&self, network: &NetworkDefinition) -> f32 {
         check_network!(network, self);
-        self.inner.as_ref().getSwigluParamAlpha()
+        unsafe {
+            trtx_sys::shim::trtx_moe_layer_get_swiglu_param_alpha(self.shim_layer_ptr_const())
+        }
     }
 
     /// See [`trtx_sys::nvinfer1::IMoELayer::setSwigluParamBeta`].
@@ -1216,14 +1524,18 @@ impl MoELayer<'_> {
         beta: f32,
     ) -> Result<()> {
         check_network!(network, self);
-        self.inner.as_mut().setSwigluParamBeta(beta);
+        unsafe {
+            trtx_sys::shim::trtx_moe_layer_set_swiglu_param_beta(self.shim_layer_ptr(), beta)
+        };
         Ok(())
     }
 
     /// See [`trtx_sys::nvinfer1::IMoELayer::getSwigluParamBeta`].
     pub fn swiglu_param_beta(&self, network: &NetworkDefinition) -> f32 {
         check_network!(network, self);
-        self.inner.as_ref().getSwigluParamBeta()
+        unsafe {
+            trtx_sys::shim::trtx_moe_layer_get_swiglu_param_beta(self.shim_layer_ptr_const())
+        }
     }
 }
 
@@ -1260,6 +1572,13 @@ impl<'network> NetworkDefinition<'network> {
         }
     }
 
+    fn shim_net_ptr(&mut self) -> *mut trtx_sys::shim::TrtxNetworkDefinition {
+        self.inner.as_mut_ptr() as *mut _
+    }
+    fn shim_net_ptr_const(&self) -> *const trtx_sys::shim::TrtxNetworkDefinition {
+        self.inner.as_ptr() as *const _
+    }
+
     /// See [`trtx_sys::nvinfer1::INetworkDefinition::addInput`].
     pub fn add_input(
         &mut self,
@@ -1269,12 +1588,15 @@ impl<'network> NetworkDefinition<'network> {
     ) -> Result<Tensor<'network>> {
         debug!("add_input name={name:?} data_type={data_type:?} dims={dims:?}");
         let name_cstr = std::ffi::CString::new(name)?;
-        let dims_struct = trtx_sys::Dims::from_slice(dims);
+        let td = slice_to_trtx_dims(dims);
         let tensor_ptr = unsafe {
-            self.inner
-                .pin_mut()
-                .addInput(name_cstr.as_ptr(), data_type.into(), &dims_struct)
-        };
+            trtx_sys::shim::trtx_network_add_input(
+                self.shim_net_ptr(),
+                name_cstr.as_ptr(),
+                data_type as i32,
+                &td,
+            )
+        } as *mut nvinfer1::ITensor;
         unsafe { Tensor::new(self.inner.as_ptr(), tensor_ptr) }
     }
 
@@ -1282,15 +1604,25 @@ impl<'network> NetworkDefinition<'network> {
     pub fn mark_output(&mut self, tensor: &'_ Tensor) {
         check_network!(self, tensor);
         debug!("mark_input tensor={}", tensor_dbg(self, tensor));
-        self.inner.pin_mut().markOutput(tensor.pin_mut());
+        unsafe {
+            trtx_sys::shim::trtx_network_mark_output(
+                self.shim_net_ptr(),
+                tensor.inner as *mut trtx_sys::shim::TrtxTensor,
+            )
+        };
     }
 
     /// See [`trtx_sys::nvinfer1::INetworkDefinition::markDebug`].
     /// Mark a tensor for debugging; at runtime use [`crate::ExecutionContext`] ([`trtx_sys::nvinfer1::IExecutionContext`]) — C++ [`setDebugListener`](https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_i_execution_context.html).
     pub fn mark_tensor_debug(&mut self, tensor: &'_ Tensor) -> Result<()> {
         check_network!(self, tensor);
-        let success = self.inner.pin_mut().markDebug(tensor.pin_mut());
-        if success {
+        let success = unsafe {
+            trtx_sys::shim::trtx_network_mark_debug(
+                self.shim_net_ptr(),
+                tensor.inner as *mut trtx_sys::shim::TrtxTensor,
+            )
+        };
+        if success != 0 {
             Ok(())
         } else {
             Err(Error::Runtime("markDebug failed".to_string()))
@@ -1300,12 +1632,17 @@ impl<'network> NetworkDefinition<'network> {
     /// See [`trtx_sys::nvinfer1::IExecutionContext`] debug APIs (C++ [docs](https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_i_execution_context.html)).
     pub fn is_debug_tensor(&self, tensor: &'_ Tensor) -> bool {
         check_network!(self, tensor);
-        self.inner.isDebugTensor(tensor.as_ref())
+        unsafe {
+            trtx_sys::shim::trtx_network_is_debug_tensor(
+                self.shim_net_ptr_const(),
+                tensor.inner as *const trtx_sys::shim::TrtxTensor,
+            ) != 0
+        }
     }
 
     /// See [`trtx_sys::nvinfer1::INetworkDefinition::getNbInputs`].
     pub fn nb_inputs(&self) -> i32 {
-        self.inner.getNbInputs()
+        unsafe { trtx_sys::shim::trtx_network_get_nb_inputs(self.shim_net_ptr_const()) }
     }
 
     #[deprecated = "use nb_inputs instead"]
@@ -1315,7 +1652,7 @@ impl<'network> NetworkDefinition<'network> {
 
     /// See [`trtx_sys::nvinfer1::INetworkDefinition::getNbOutputs`].
     pub fn nb_outputs(&self) -> i32 {
-        self.inner.getNbOutputs()
+        unsafe { trtx_sys::shim::trtx_network_get_nb_outputs(self.shim_net_ptr_const()) }
     }
 
     #[deprecated = "use nb_outputs instead"]
@@ -1325,7 +1662,9 @@ impl<'network> NetworkDefinition<'network> {
 
     /// See [`trtx_sys::nvinfer1::INetworkDefinition::getInput`].
     pub fn input(&self, index: i32) -> Result<Tensor<'network>> {
-        let tensor_ptr = self.inner.getInput(index);
+        let tensor_ptr =
+            unsafe { trtx_sys::shim::trtx_network_get_input(self.shim_net_ptr_const(), index) }
+                as *mut nvinfer1::ITensor;
         if tensor_ptr.is_null() {
             return Err(Error::Runtime(format!(
                 "Failed to get input at index {}",
@@ -1342,7 +1681,9 @@ impl<'network> NetworkDefinition<'network> {
 
     /// See [`trtx_sys::nvinfer1::INetworkDefinition::getOutput`].
     pub fn output(&self, index: i32) -> Result<Tensor<'network>> {
-        let tensor_ptr = self.inner.getOutput(index);
+        let tensor_ptr =
+            unsafe { trtx_sys::shim::trtx_network_get_output(self.shim_net_ptr_const(), index) }
+                as *mut nvinfer1::ITensor;
         if tensor_ptr.is_null() {
             return Err(Error::Runtime(format!(
                 "Failed to get output at index {}",
@@ -1378,7 +1719,7 @@ impl<'network> NetworkDefinition<'network> {
     /// Number of layers in the network (for introspection/dumping).
     /// See [INetworkDefinition::getNbLayers]
     pub fn nb_layers(&self) -> i32 {
-        self.inner.getNbLayers()
+        unsafe { trtx_sys::shim::trtx_network_get_nb_layers(self.shim_net_ptr_const()) }
     }
 
     #[deprecated = "use nb_layers instead"]
@@ -1387,7 +1728,9 @@ impl<'network> NetworkDefinition<'network> {
     }
 
     pub fn layer(&self, layer_index: i32) -> Result<DynLayer<'network>> {
-        let layer_ptr = self.inner.getLayer(layer_index);
+        let layer_ptr =
+            unsafe { trtx_sys::shim::trtx_network_get_layer(self.shim_net_ptr_const(), layer_index) }
+                as *mut nvinfer1::ILayer;
         DynLayer::new_dyn(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -1436,10 +1779,13 @@ impl<'network> NetworkDefinition<'network> {
             "add_activation input={} activation_type={activation_type:?}",
             tensor_dbg(self, input)
         );
-        let layer_ptr = self
-            .inner
-            .pin_mut()
-            .addActivation(input.pin_mut(), activation_type.into());
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_activation(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                activation_type as i32,
+            )
+        } as *mut nvinfer1::IActivationLayer;
         ActivationLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -1451,7 +1797,13 @@ impl<'network> NetworkDefinition<'network> {
     ) -> Result<UnaryLayer<'network>> {
         check_network!(self, input);
         debug!("add_unary input={} op={op:?}", tensor_dbg(self, input));
-        let layer_ptr = self.inner.pin_mut().addUnary(input.pin_mut(), op.into());
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_unary(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                op as i32,
+            )
+        } as *mut nvinfer1::IUnaryLayer;
         UnaryLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -1459,8 +1811,12 @@ impl<'network> NetworkDefinition<'network> {
     pub fn add_identity(&mut self, input: &'_ Tensor) -> Result<IdentityLayer<'network>> {
         check_network!(self, input);
         debug!("add_identity input={}", tensor_dbg(self, input));
-        let layer_ptr = self.inner.pin_mut().addIdentity(input.pin_mut());
-
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_identity(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+            )
+        } as *mut nvinfer1::IIdentityLayer;
         IdentityLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -1468,7 +1824,12 @@ impl<'network> NetworkDefinition<'network> {
     pub fn add_shape(&mut self, input: &'_ Tensor) -> Result<ShapeLayer<'network>> {
         check_network!(self, input);
         debug!("add_shape input={}", tensor_dbg(self, input));
-        let layer_ptr = self.inner.pin_mut().addShape(input.pin_mut());
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_shape(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+            )
+        } as *mut nvinfer1::IShapeLayer;
         ShapeLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -1483,10 +1844,13 @@ impl<'network> NetworkDefinition<'network> {
             "add_cast input={} to_type={to_type:?}",
             tensor_dbg(self, input)
         );
-        let layer_ptr = self
-            .inner
-            .pin_mut()
-            .addCast(input.pin_mut(), to_type.into());
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_cast(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                to_type as i32,
+            )
+        } as *mut nvinfer1::ICastLayer;
         CastLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -1504,10 +1868,14 @@ impl<'network> NetworkDefinition<'network> {
             tensor_dbg(self, input1),
             tensor_dbg(self, input2)
         );
-        let layer_ptr =
-            self.inner
-                .pin_mut()
-                .addElementWise(input1.pin_mut(), input2.pin_mut(), op.into());
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_element_wise(
+                self.shim_net_ptr(),
+                input1.inner as *mut trtx_sys::shim::TrtxTensor,
+                input2.inner as *mut trtx_sys::shim::TrtxTensor,
+                op as i32,
+            )
+        } as *mut nvinfer1::IElementWiseLayer;
         ElementWiseLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -1523,11 +1891,15 @@ impl<'network> NetworkDefinition<'network> {
             "add_pooling input={} pooling_type={pooling_type:?} window_size={window_size:?}",
             tensor_dbg(self, input)
         );
-        let window_dims = trtx_sys::Dims::new_2d(window_size[0], window_size[1]);
-        let layer_ptr =
-            self.inner
-                .pin_mut()
-                .addPoolingNd(input.pin_mut(), pooling_type.into(), &window_dims);
+        let window_td = slice_to_trtx_dims(window_size);
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_pooling_nd(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                pooling_type as i32,
+                &window_td,
+            )
+        } as *mut nvinfer1::IPoolingLayer;
         PoolingLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -1535,7 +1907,12 @@ impl<'network> NetworkDefinition<'network> {
     pub fn add_shuffle(&'_ mut self, input: &'_ Tensor) -> Result<ShuffleLayer<'network>> {
         check_network!(self, input);
         debug!("add_shuffle input={}", tensor_dbg(self, input));
-        let layer_ptr = self.inner.pin_mut().addShuffle(input.pin_mut());
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_shuffle(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+            )
+        } as *mut nvinfer1::IShuffleLayer;
         ShuffleLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -1554,12 +1931,15 @@ impl<'network> NetworkDefinition<'network> {
             tensor_dbg(self, input0),
             tensor_dbg(self, input1)
         );
-        let layer_ptr = self.inner.pin_mut().addMatrixMultiply(
-            input0.pin_mut(),
-            op0.into(),
-            input1.pin_mut(),
-            op1.into(),
-        );
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_matrix_multiply(
+                self.shim_net_ptr(),
+                input0.inner as *mut trtx_sys::shim::TrtxTensor,
+                op0 as i32,
+                input1.inner as *mut trtx_sys::shim::TrtxTensor,
+                op1 as i32,
+            )
+        } as *mut nvinfer1::IMatrixMultiplyLayer;
         MatrixMultiplyLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -1576,22 +1956,23 @@ impl<'network> NetworkDefinition<'network> {
             "add_convolution_deferrred_weights input={} nb_output_maps={nb_output_maps} kernel_size={kernel_size:?}",
             tensor_dbg(self, input)
         );
-        let kernel_dims = trtx_sys::Dims::new_2d(kernel_size[0] as i64, kernel_size[1] as i64);
-        let layer_ptr = self.inner.pin_mut().addConvolutionNd(
-            input.pin_mut(),
-            nb_output_maps as i64,
-            &kernel_dims,
-            Weights {
-                type_: nvinfer1::DataType::kFLOAT,
-                values: std::ptr::null(),
-                count: 0,
-            },
-            Weights {
-                type_: nvinfer1::DataType::kFLOAT,
-                values: std::ptr::null(),
-                count: 0,
-            },
-        );
+        let kernel_dims =
+            slice_to_trtx_dims(&[kernel_size[0] as i64, kernel_size[1] as i64]);
+        let empty_w = trtx_sys::shim::TrtxWeights {
+            data_type: nvinfer1::DataType::kFLOAT as i32,
+            values: std::ptr::null(),
+            count: 0,
+        };
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_convolution_nd(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                nb_output_maps as i64,
+                &kernel_dims,
+                empty_w,
+                empty_w,
+            )
+        } as *mut nvinfer1::IConvolutionLayer;
         ConvolutionLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -1666,21 +2047,28 @@ impl<'network> NetworkDefinition<'network> {
         } else {
             std::ptr::null()
         };
-        let kernel_dims = trtx_sys::Dims::new_2d(kernel_size[0] as i64, kernel_size[1] as i64);
-        let kernel_w = trtx_sys::nvinfer1::Weights::new_with_type(
-            kernel_dtype.into(),
-            kernel_ptr,
-            weight_count,
-        );
-        let bias_w =
-            trtx_sys::nvinfer1::Weights::new_with_type(bias_dtype_val.into(), bias_ptr, bias_count);
-        let layer_ptr = self.inner.pin_mut().addConvolutionNd(
-            input.pin_mut(),
-            nb_output_maps as i64,
-            &kernel_dims,
-            kernel_w,
-            bias_w,
-        );
+        let kernel_dims =
+            slice_to_trtx_dims(&[kernel_size[0] as i64, kernel_size[1] as i64]);
+        let kernel_w = trtx_sys::shim::TrtxWeights {
+            data_type: kernel_dtype as i32,
+            values: kernel_ptr,
+            count: weight_count,
+        };
+        let bias_w = trtx_sys::shim::TrtxWeights {
+            data_type: bias_dtype_val as i32,
+            values: bias_ptr,
+            count: bias_count,
+        };
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_convolution_nd(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                nb_output_maps as i64,
+                &kernel_dims,
+                kernel_w,
+                bias_w,
+            )
+        } as *mut nvinfer1::IConvolutionLayer;
         ConvolutionLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -1724,21 +2112,27 @@ impl<'network> NetworkDefinition<'network> {
         } else {
             std::ptr::null()
         };
-        let kernel_dims = trtx_sys::Dims::new_2d(kernel_size[0], kernel_size[1]);
-        let kernel_w = trtx_sys::nvinfer1::Weights::new_with_type(
-            kernel_dtype.into(),
-            kernel_ptr,
-            weight_count,
-        );
-        let bias_w =
-            trtx_sys::nvinfer1::Weights::new_with_type(bias_dtype_val.into(), bias_ptr, bias_count);
-        let layer_ptr = self.inner.pin_mut().addDeconvolutionNd(
-            input.pin_mut(),
-            nb_output_maps,
-            kernel_dims,
-            kernel_w,
-            bias_w,
-        );
+        let kernel_dims = slice_to_trtx_dims(&[kernel_size[0], kernel_size[1]]);
+        let kernel_w = trtx_sys::shim::TrtxWeights {
+            data_type: kernel_dtype as i32,
+            values: kernel_ptr,
+            count: weight_count,
+        };
+        let bias_w = trtx_sys::shim::TrtxWeights {
+            data_type: bias_dtype_val as i32,
+            values: bias_ptr,
+            count: bias_count,
+        };
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_deconvolution_nd(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                nb_output_maps,
+                &kernel_dims,
+                kernel_w,
+                bias_w,
+            )
+        } as *mut nvinfer1::IDeconvolutionLayer;
         DeconvolutionLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -1758,22 +2152,22 @@ impl<'network> NetworkDefinition<'network> {
             "add_deconvolution_deferred_weights input={} nb_output_maps={nb_output_maps} kernel_size={kernel_size:?}",
             tensor_dbg(self, input)
         );
-        let kernel_dims = trtx_sys::Dims::new_2d(kernel_size[0], kernel_size[1]);
-        let layer_ptr = self.inner.pin_mut().addDeconvolutionNd(
-            input.pin_mut(),
-            nb_output_maps,
-            kernel_dims,
-            Weights {
-                type_: nvinfer1::DataType::kFLOAT,
-                values: std::ptr::null(),
-                count: 0,
-            },
-            Weights {
-                type_: nvinfer1::DataType::kFLOAT,
-                values: std::ptr::null(),
-                count: 0,
-            },
-        );
+        let kernel_dims = slice_to_trtx_dims(&[kernel_size[0], kernel_size[1]]);
+        let empty_w = trtx_sys::shim::TrtxWeights {
+            data_type: nvinfer1::DataType::kFLOAT as i32,
+            values: std::ptr::null(),
+            count: 0,
+        };
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_deconvolution_nd(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                nb_output_maps,
+                &kernel_dims,
+                empty_w,
+                empty_w,
+            )
+        } as *mut nvinfer1::IDeconvolutionLayer;
         DeconvolutionLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -1819,14 +2213,14 @@ impl<'network> NetworkDefinition<'network> {
         }
         let input_names: Vec<String> = inputs.iter().map(|t| tensor_dbg(self, t)).collect();
         debug!("add_concatenation inputs={input_names:?}");
-        let mut input_ptrs: Vec<*mut std::ffi::c_void> = inputs
+        let input_ptrs: Vec<*mut trtx_sys::shim::TrtxTensor> = inputs
             .iter()
-            .map(|t| t.as_mut() as *mut ITensor as *mut _)
+            .map(|t| t.inner as *mut trtx_sys::shim::TrtxTensor)
             .collect();
         let layer_ptr = unsafe {
-            trtx_sys::network_add_concatenation(
-                self.inner.as_mut_ptr() as *mut std::ffi::c_void,
-                input_ptrs.as_mut_ptr(),
+            trtx_sys::shim::trtx_network_add_concatenation(
+                self.inner.as_ptr() as *mut trtx_sys::shim::TrtxNetworkDefinition,
+                input_ptrs.as_ptr(),
                 inputs.len() as i32,
             )
         } as *mut IConcatenationLayer;
@@ -1868,22 +2262,25 @@ impl<'network> NetworkDefinition<'network> {
                 weights.len()
             );
         }
-        let dims_struct = trtx_sys::Dims::from_slice(dims);
-        let weights_struct = trtx_sys::nvinfer1::Weights::new_with_type(
-            data_type.into(),
-            {
+        let dims_td = slice_to_trtx_dims(dims);
+        let weights_td = trtx_sys::shim::TrtxWeights {
+            data_type: data_type as i32,
+            values: {
                 self.small_copied_weights.push(weights);
                 self.small_copied_weights
                     .last()
                     .expect("can't be empty. we just pushed")
                     .as_ptr()
             } as *const std::ffi::c_void,
-            element_count,
-        );
-        let layer_ptr = self
-            .inner
-            .pin_mut()
-            .addConstant(&dims_struct, weights_struct);
+            count: element_count,
+        };
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_constant(
+                self.shim_net_ptr(),
+                &dims_td,
+                weights_td,
+            )
+        } as *mut nvinfer1::IConstantLayer;
         ConstantLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -1902,10 +2299,10 @@ impl<'network> NetworkDefinition<'network> {
                 weights.len()
             );
         }
-        let dims_struct = trtx_sys::Dims::from_slice(dims);
-        let weights_struct = trtx_sys::nvinfer1::Weights::new_with_type(
-            data_type.into(),
-            if copy {
+        let dims_td = slice_to_trtx_dims(dims);
+        let weights_td = trtx_sys::shim::TrtxWeights {
+            data_type: data_type as i32,
+            values: if copy {
                 self.small_copied_weights.push(weights.to_vec());
                 self.small_copied_weights
                     .last()
@@ -1914,12 +2311,15 @@ impl<'network> NetworkDefinition<'network> {
             } else {
                 weights.as_ptr()
             } as *const std::ffi::c_void,
-            element_count,
-        );
-        let layer_ptr = self
-            .inner
-            .pin_mut()
-            .addConstant(&dims_struct, weights_struct);
+            count: element_count,
+        };
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_constant(
+                self.shim_net_ptr(),
+                &dims_td,
+                weights_td,
+            )
+        } as *mut nvinfer1::IConstantLayer;
         ConstantLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -1948,9 +2348,16 @@ impl<'network> NetworkDefinition<'network> {
             "add_softmax input={} axes={axes:?}",
             tensor_dbg(self, input)
         );
-        let layer_ptr = self.inner.pin_mut().addSoftMax(input.pin_mut());
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_softmax(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+            )
+        } as *mut nvinfer1::ISoftMaxLayer;
         let mut rtn = SoftMaxLayer::new(self.inner.as_ptr(), layer_ptr)?;
-        rtn.inner.as_mut().setAxes(axes.to_bits());
+        unsafe {
+            trtx_sys::shim::trtx_softmax_layer_set_axes(rtn.shim_layer_ptr(), axes.to_bits())
+        };
         Ok(rtn)
     }
 
@@ -1989,22 +2396,21 @@ impl<'network> NetworkDefinition<'network> {
             }
         };
 
-        let shift_w = trtx_sys::nvinfer1::Weights::new_float(
-            shift.as_ptr() as *const std::ffi::c_void,
-            weight_count,
-        );
-        let scale_w = trtx_sys::nvinfer1::Weights::new_float(
-            scale.as_ptr() as *const std::ffi::c_void,
-            weight_count,
-        );
-        let power_w = trtx_sys::nvinfer1::Weights::new_float(
-            power.as_ptr() as *const std::ffi::c_void,
-            weight_count,
-        );
-        let layer_ptr =
-            self.inner
-                .pin_mut()
-                .addScale(input.pin_mut(), mode.into(), shift_w, scale_w, power_w);
+        let mk = |buf: &[u8]| trtx_sys::shim::TrtxWeights {
+            data_type: nvinfer1::DataType::kFLOAT as i32,
+            values: buf.as_ptr() as *const std::ffi::c_void,
+            count: weight_count,
+        };
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_scale(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                mode as i32,
+                mk(shift),
+                mk(scale),
+                mk(power),
+            )
+        } as *mut nvinfer1::IScaleLayer;
         ScaleLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -2022,10 +2428,15 @@ impl<'network> NetworkDefinition<'network> {
             tensor_dbg(self, input)
         );
         let axes_bits = axes.to_bits();
-        let layer_ptr =
-            self.inner
-                .pin_mut()
-                .addReduce(input.pin_mut(), op.into(), axes_bits, keep_dims);
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_reduce(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                op as i32,
+                axes_bits,
+                keep_dims as i32,
+            )
+        } as *mut nvinfer1::IReduceLayer;
         ReduceLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -2066,13 +2477,16 @@ impl<'network> NetworkDefinition<'network> {
             tensor_dbg(self, input),
             tensor_dbg(self, axis_tensor)
         );
-        let layer_ptr = self.inner.pin_mut().addCumulative(
-            input.pin_mut(),
-            axis_tensor.pin_mut(),
-            op.into(),
-            exclusive,
-            reverse,
-        );
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_cumulative(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                axis_tensor.inner as *mut trtx_sys::shim::TrtxTensor,
+                op as i32,
+                exclusive as i32,
+                reverse as i32,
+            )
+        } as *mut nvinfer1::ICumulativeLayer;
         CumulativeLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -2094,13 +2508,18 @@ impl<'network> NetworkDefinition<'network> {
                 "start, size, and stride must have the same length".to_string(),
             ));
         }
-        let start_dims = trtx_sys::Dims::from_slice(start);
-        let size_dims = trtx_sys::Dims::from_slice(size);
-        let stride_dims = trtx_sys::Dims::from_slice(stride);
-        let layer_ptr =
-            self.inner
-                .pin_mut()
-                .addSlice(input.pin_mut(), &start_dims, &size_dims, &stride_dims);
+        let start_td = slice_to_trtx_dims(start);
+        let size_td = slice_to_trtx_dims(size);
+        let stride_td = slice_to_trtx_dims(stride);
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_slice(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                &start_td,
+                &size_td,
+                &stride_td,
+            )
+        } as *mut nvinfer1::ISliceLayer;
         SliceLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -2118,17 +2537,27 @@ impl<'network> NetworkDefinition<'network> {
             tensor_dbg(self, input)
         );
         let axes_bits = axes.to_bits();
-        let layer_ptr = self
-            .inner
-            .pin_mut()
-            .addTopK(input.pin_mut(), op.into(), k, axes_bits);
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_top_k(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                op as i32,
+                k,
+                axes_bits,
+            )
+        } as *mut nvinfer1::ITopKLayer;
         TopKLayer::new(self.inner.as_ptr(), layer_ptr)
     }
     /// See [`trtx_sys::nvinfer1::INetworkDefinition::addResize`].
     pub fn add_resize(&mut self, input: &'_ Tensor) -> Result<ResizeLayer<'network>> {
         check_network!(self, input);
         debug!("add_resize input={}", tensor_dbg(self, input));
-        let layer_ptr = self.inner.pin_mut().addResize(input.pin_mut());
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_resize(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+            )
+        } as *mut nvinfer1::IResizeLayer;
         ResizeLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -2146,10 +2575,14 @@ impl<'network> NetworkDefinition<'network> {
             tensor_dbg(self, data),
             tensor_dbg(self, indices)
         );
-        let layer_ptr = self
-            .inner
-            .pin_mut()
-            .addGather(data.pin_mut(), indices.pin_mut(), axis);
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_gather(
+                self.shim_net_ptr(),
+                data.inner as *mut trtx_sys::shim::TrtxTensor,
+                indices.inner as *mut trtx_sys::shim::TrtxTensor,
+                axis,
+            )
+        } as *mut nvinfer1::IGatherLayer;
         GatherLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -2170,12 +2603,15 @@ impl<'network> NetworkDefinition<'network> {
             tensor_dbg(self, indices),
             tensor_dbg(self, updates)
         );
-        let layer_ptr = self.inner.pin_mut().addScatter(
-            data.pin_mut(),
-            indices.pin_mut(),
-            updates.pin_mut(),
-            mode.into(),
-        );
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_scatter(
+                self.shim_net_ptr(),
+                data.inner as *mut trtx_sys::shim::TrtxTensor,
+                indices.inner as *mut trtx_sys::shim::TrtxTensor,
+                updates.inner as *mut trtx_sys::shim::TrtxTensor,
+                mode as i32,
+            )
+        } as *mut nvinfer1::IScatterLayer;
         ScatterLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -2193,16 +2629,14 @@ impl<'network> NetworkDefinition<'network> {
             tensor_dbg(self, input),
             tensor_dbg(self, scale)
         );
-        #[cfg(not(feature = "enterprise"))]
-        let layer_ptr =
-            self.inner
-                .pin_mut()
-                .addQuantize(input.pin_mut(), scale.pin_mut(), output_type.into());
-        #[cfg(feature = "enterprise")]
-        let layer_ptr =
-            self.inner
-                .pin_mut()
-                .addQuantize1(input.pin_mut(), scale.pin_mut(), output_type.into());
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_quantize(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                scale.inner as *mut trtx_sys::shim::TrtxTensor,
+                output_type as i32,
+            )
+        } as *mut nvinfer1::IQuantizeLayer;
         QuantizeLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -2220,18 +2654,14 @@ impl<'network> NetworkDefinition<'network> {
             tensor_dbg(self, input),
             tensor_dbg(self, scale)
         );
-        #[cfg(not(feature = "enterprise"))]
-        let layer_ptr = self.inner.pin_mut().addDequantize(
-            input.pin_mut(),
-            scale.pin_mut(),
-            output_type.into(),
-        );
-        #[cfg(feature = "enterprise")]
-        let layer_ptr = self.inner.pin_mut().addDequantize1(
-            input.pin_mut(),
-            scale.pin_mut(),
-            output_type.into(),
-        );
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_dequantize(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                scale.inner as *mut trtx_sys::shim::TrtxTensor,
+                output_type as i32,
+            )
+        } as *mut nvinfer1::IDequantizeLayer;
         DequantizeLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -2251,11 +2681,14 @@ impl<'network> NetworkDefinition<'network> {
             tensor_dbg(self, then_input),
             tensor_dbg(self, else_input)
         );
-        let layer_ptr = self.inner.pin_mut().addSelect(
-            condition.pin_mut(),
-            then_input.pin_mut(),
-            else_input.pin_mut(),
-        );
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_select(
+                self.shim_net_ptr(),
+                condition.inner as *mut trtx_sys::shim::TrtxTensor,
+                then_input.inner as *mut trtx_sys::shim::TrtxTensor,
+                else_input.inner as *mut trtx_sys::shim::TrtxTensor,
+            )
+        } as *mut nvinfer1::ISelectLayer;
         SelectLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -2276,12 +2709,16 @@ impl<'network> NetworkDefinition<'network> {
                 "pre_padding and post_padding must have the same length".to_string(),
             ));
         }
-        let pre_dims = trtx_sys::Dims::from_slice(pre_padding);
-        let post_dims = trtx_sys::Dims::from_slice(post_padding);
-        let layer_ptr = self
-            .inner
-            .pin_mut()
-            .addPaddingNd(input.pin_mut(), &pre_dims, &post_dims);
+        let pre_td = slice_to_trtx_dims(pre_padding);
+        let post_td = slice_to_trtx_dims(post_padding);
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_padding_nd(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                &pre_td,
+                &post_td,
+            )
+        } as *mut nvinfer1::IPaddingLayer;
         PaddingLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -2294,10 +2731,12 @@ impl<'network> NetworkDefinition<'network> {
         );
         let message_cstr = std::ffi::CString::new(message)?;
         let layer_ptr = unsafe {
-            self.inner
-                .pin_mut()
-                .addAssertion(condition.pin_mut(), message_cstr.as_ptr())
-        };
+            trtx_sys::shim::trtx_network_add_assertion(
+                self.shim_net_ptr(),
+                condition.inner as *mut trtx_sys::shim::TrtxTensor,
+                message_cstr.as_ptr(),
+            )
+        } as *mut nvinfer1::IAssertionLayer;
         let _ = AssertionLayer::new(self.inner.as_ptr(), layer_ptr)?;
         Ok(())
     }
@@ -2305,7 +2744,8 @@ impl<'network> NetworkDefinition<'network> {
     /// See [`trtx_sys::nvinfer1::INetworkDefinition::addLoop`].
     pub fn add_loop(&mut self) -> Result<Loop<'network>> {
         debug!("add_loop");
-        let loop_ptr = self.inner.pin_mut().addLoop();
+        let loop_ptr = unsafe { trtx_sys::shim::trtx_network_add_loop(self.shim_net_ptr()) }
+            as *mut nvinfer1::ILoop;
         let loop_ptr = unsafe { loop_ptr.as_mut() }
             .ok_or_else(|| Error::Runtime("Failed to add loop".to_string()))?;
         Ok(Loop {
@@ -2317,7 +2757,9 @@ impl<'network> NetworkDefinition<'network> {
     /// See [`trtx_sys::nvinfer1::INetworkDefinition::addIfConditional`].
     pub fn add_if_conditional(&mut self) -> Result<IfConditional<'network>> {
         debug!("add_if_conditional");
-        let if_ptr = self.inner.pin_mut().addIfConditional();
+        let if_ptr =
+            unsafe { trtx_sys::shim::trtx_network_add_if_conditional(self.shim_net_ptr()) }
+                as *mut nvinfer1::IIfConditional;
         let if_ptr = unsafe { if_ptr.as_mut() }
             .ok_or_else(|| Error::Runtime("Failed to add if conditional".to_string()))?;
         Ok(IfConditional {
@@ -2345,13 +2787,16 @@ impl<'network> NetworkDefinition<'network> {
             tensor_dbg(self, key),
             tensor_dbg(self, value)
         );
-        let attn_ptr = self.inner.pin_mut().addAttention(
-            query.pin_mut(),
-            key.pin_mut(),
-            value.pin_mut(),
-            norm_op.into(),
-            causal,
-        );
+        let attn_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_attention(
+                self.shim_net_ptr(),
+                query.inner as *mut trtx_sys::shim::TrtxTensor,
+                key.inner as *mut trtx_sys::shim::TrtxTensor,
+                value.inner as *mut trtx_sys::shim::TrtxTensor,
+                norm_op as i32,
+                causal as i32,
+            )
+        } as *mut nvinfer1::IAttention;
         let attn = unsafe { attn_ptr.as_mut() }
             .ok_or_else(|| Error::Runtime("Failed to add attention".to_string()))?;
         Ok(Attention {
@@ -2377,11 +2822,14 @@ impl<'network> NetworkDefinition<'network> {
             tensor_dbg(self, selected_experts_for_tokens),
             tensor_dbg(self, scores_for_selected_experts)
         );
-        let layer_ptr = self.inner.pin_mut().addMoE(
-            hidden_states.pin_mut(),
-            selected_experts_for_tokens.pin_mut(),
-            scores_for_selected_experts.pin_mut(),
-        );
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_moe(
+                self.shim_net_ptr(),
+                hidden_states.inner as *mut trtx_sys::shim::TrtxTensor,
+                selected_experts_for_tokens.inner as *mut trtx_sys::shim::TrtxTensor,
+                scores_for_selected_experts.inner as *mut trtx_sys::shim::TrtxTensor,
+            )
+        } as *mut nvinfer1::IMoELayer;
         MoELayer::new(self.inner.as_ptr(), layer_ptr)
     }
 
@@ -2403,20 +2851,21 @@ impl<'network> NetworkDefinition<'network> {
             tensor_dbg(self, input)
         );
         let (groups_ptr, group_size) = if groups.is_empty() {
-            (std::ptr::null_mut(), 0i64)
+            (std::ptr::null(), 0i64)
         } else {
-            (groups.as_ptr() as *mut i64, groups.len() as i64)
+            (groups.as_ptr(), groups.len() as i64)
         };
         let layer_ptr = unsafe {
-            self.inner.pin_mut().addDistCollective(
-                input.pin_mut(),
-                dist_collective_op.into(),
-                reduce_op.into(),
+            trtx_sys::shim::trtx_network_add_dist_collective(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                dist_collective_op as i32,
+                reduce_op as i32,
                 root,
                 groups_ptr,
                 group_size,
             )
-        };
+        } as *mut nvinfer1::IDistCollectiveLayer;
         DistCollectiveLayer::new(self.inner.as_ptr(), layer_ptr)
     }
 }
@@ -2504,6 +2953,19 @@ impl ExactSizeIterator for NetworkLayerIter<'_, '_> {}
 // --- IAttention ---
 
 impl<'network> Attention<'network> {
+    fn shim_ptr(&mut self) -> *mut trtx_sys::shim::TrtxAttention {
+        unsafe {
+            self.inner.as_mut().get_unchecked_mut() as *mut nvinfer1::IAttention
+                as *mut trtx_sys::shim::TrtxAttention
+        }
+    }
+    fn shim_ptr_const(&self) -> *const trtx_sys::shim::TrtxAttention {
+        (&*self.inner) as *const nvinfer1::IAttention as *const trtx_sys::shim::TrtxAttention
+    }
+    fn tensor_shim(t: &Tensor) -> *mut trtx_sys::shim::TrtxTensor {
+        t.inner as *mut trtx_sys::shim::TrtxTensor
+    }
+
     /// See [`trtx_sys::nvinfer1::IAttention::setNormalizationOperation`].
     pub fn set_normalization_operation(
         &mut self,
@@ -2511,9 +2973,9 @@ impl<'network> Attention<'network> {
         op: trtx_sys::AttentionNormalizationOp,
     ) -> Result<()> {
         check_network!(network, self);
-        self.inner
-            .as_mut()
-            .setNormalizationOperation(op.into())
+        (unsafe {
+            trtx_sys::shim::trtx_attention_set_normalization_operation(self.shim_ptr(), op as i32)
+        } != 0)
             .ok_or_err(PropertySetAttempt::AttentionLayerNormalizationOp)
     }
 
@@ -2523,16 +2985,19 @@ impl<'network> Attention<'network> {
         network: &NetworkDefinition,
     ) -> trtx_sys::AttentionNormalizationOp {
         check_network!(network, self);
-        self.inner.getNormalizationOperation().into()
+        let raw = unsafe {
+            trtx_sys::shim::trtx_attention_get_normalization_operation(self.shim_ptr_const())
+        };
+        unsafe { std::mem::transmute::<i32, trtx_sys::AttentionNormalizationOp>(raw) }
     }
 
     /// See [`trtx_sys::nvinfer1::IAttention::setMask`].
     pub fn set_mask(&mut self, network: &mut NetworkDefinition, mask: &Tensor) -> Result<()> {
         check_network!(network, self);
         check_network!(network, mask);
-        self.inner
-            .as_mut()
-            .setMask(mask.pin_mut())
+        (unsafe {
+            trtx_sys::shim::trtx_attention_set_mask(self.shim_ptr(), Self::tensor_shim(mask))
+        } != 0)
             .ok_or_err(PropertySetAttempt::AttentionLayerMask)
     }
 
@@ -2541,7 +3006,8 @@ impl<'network> Attention<'network> {
     /// Note: C++ exposes `getMask` as a non-`const` method; this wrapper takes `&mut self` accordingly.
     pub fn mask(&mut self, network: &mut NetworkDefinition) -> Option<Tensor<'network>> {
         check_network!(network, self);
-        let p = self.inner.as_mut().getMask();
+        let p =
+            unsafe { trtx_sys::shim::trtx_attention_get_mask(self.shim_ptr()) } as *mut nvinfer1::ITensor;
         if p.is_null() {
             None
         } else {
@@ -2552,16 +3018,15 @@ impl<'network> Attention<'network> {
     /// See [`trtx_sys::nvinfer1::IAttention::setCausal`].
     pub fn set_causal(&mut self, network: &mut NetworkDefinition, is_causal: bool) -> Result<()> {
         check_network!(network, self);
-        self.inner
-            .as_mut()
-            .setCausal(is_causal)
+        (unsafe { trtx_sys::shim::trtx_attention_set_causal(self.shim_ptr(), is_causal as i32) }
+            != 0)
             .ok_or_err(PropertySetAttempt::AttentionLayerCausal)
     }
 
     /// See [`trtx_sys::nvinfer1::IAttention::getCausal`].
     pub fn causal(&self, network: &NetworkDefinition) -> bool {
         check_network!(network, self);
-        self.inner.getCausal()
+        unsafe { trtx_sys::shim::trtx_attention_get_causal(self.shim_ptr_const()) != 0 }
     }
 
     /// See [`trtx_sys::nvinfer1::IAttention::setDecomposable`].
@@ -2571,16 +3036,16 @@ impl<'network> Attention<'network> {
         decomposable: bool,
     ) -> Result<()> {
         check_network!(network, self);
-        self.inner
-            .as_mut()
-            .setDecomposable(decomposable)
+        (unsafe {
+            trtx_sys::shim::trtx_attention_set_decomposable(self.shim_ptr(), decomposable as i32)
+        } != 0)
             .ok_or_err(PropertySetAttempt::AttentionLayerDecomposable)
     }
 
     /// See [`trtx_sys::nvinfer1::IAttention::getDecomposable`].
     pub fn decomposable(&self, network: &NetworkDefinition) -> bool {
         check_network!(network, self);
-        self.inner.getDecomposable()
+        unsafe { trtx_sys::shim::trtx_attention_get_decomposable(self.shim_ptr_const()) != 0 }
     }
 
     /// See [`trtx_sys::nvinfer1::IAttention::setInput`].
@@ -2592,22 +3057,28 @@ impl<'network> Attention<'network> {
     ) -> Result<()> {
         check_network!(network, self);
         check_network!(network, input);
-        self.inner
-            .as_mut()
-            .setInput(index, input.pin_mut())
+        (unsafe {
+            trtx_sys::shim::trtx_attention_set_input(
+                self.shim_ptr(),
+                index,
+                Self::tensor_shim(input),
+            )
+        } != 0)
             .ok_or_err(PropertySetAttempt::AttentionLayerInput)
     }
 
     /// See [`trtx_sys::nvinfer1::IAttention::getNbInputs`].
     pub fn num_inputs(&self, network: &NetworkDefinition) -> i32 {
         check_network!(network, self);
-        self.inner.getNbInputs()
+        unsafe { trtx_sys::shim::trtx_attention_get_nb_inputs(self.shim_ptr_const()) }
     }
 
     /// See [`trtx_sys::nvinfer1::IAttention::getInput`].
     pub fn input(&self, network: &NetworkDefinition, index: i32) -> Result<Tensor<'network>> {
         check_network!(network, self);
-        let tensor_ptr = self.inner.getInput(index);
+        let tensor_ptr =
+            unsafe { trtx_sys::shim::trtx_attention_get_input(self.shim_ptr_const(), index) }
+                as *mut nvinfer1::ITensor;
         unsafe { Tensor::new(self.network, tensor_ptr) }
     }
 
@@ -2619,13 +3090,15 @@ impl<'network> Attention<'network> {
     /// See [`trtx_sys::nvinfer1::IAttention::getNbOutputs`].
     pub fn num_outputs(&self, network: &NetworkDefinition) -> i32 {
         check_network!(network, self);
-        self.inner.getNbOutputs()
+        unsafe { trtx_sys::shim::trtx_attention_get_nb_outputs(self.shim_ptr_const()) }
     }
 
     /// See [`trtx_sys::nvinfer1::IAttention::getOutput`]. IAttention has one output (index 0).
     pub fn output(&self, network: &NetworkDefinition, index: i32) -> Result<Tensor<'network>> {
         check_network!(network, self);
-        let tensor_ptr = self.inner.getOutput(index);
+        let tensor_ptr =
+            unsafe { trtx_sys::shim::trtx_attention_get_output(self.shim_ptr_const(), index) }
+                as *mut nvinfer1::ITensor;
         unsafe { Tensor::new(self.network, tensor_ptr) }
     }
 
@@ -2640,14 +3113,14 @@ impl<'network> Attention<'network> {
     pub fn set_name(&mut self, network: &mut NetworkDefinition, name: &str) -> Result<()> {
         check_network!(network, self);
         let name = CString::new(name)?;
-        unsafe { self.inner.as_mut().setName(name.as_ptr()) }
+        (unsafe { trtx_sys::shim::trtx_attention_set_name(self.shim_ptr(), name.as_ptr()) } != 0)
             .ok_or_err(PropertySetAttempt::AttentionLayerName)
     }
 
     /// See [`trtx_sys::nvinfer1::IAttention::getName`].
     pub fn name(&self, network: &NetworkDefinition) -> String {
         check_network!(network, self);
-        let name = self.inner.getName();
+        let name = unsafe { trtx_sys::shim::trtx_attention_get_name(self.shim_ptr_const()) };
         if name.is_null() {
             "(unamed)".to_string()
         } else {
@@ -2663,9 +3136,12 @@ impl<'network> Attention<'network> {
     ) -> Result<()> {
         check_network!(network, self);
         check_network!(network, tensor);
-        self.inner
-            .as_mut()
-            .setNormalizationQuantizeScale(tensor.pin_mut())
+        (unsafe {
+            trtx_sys::shim::trtx_attention_set_normalization_quantize_scale(
+                self.shim_ptr(),
+                Self::tensor_shim(tensor),
+            )
+        } != 0)
             .ok_or_err(PropertySetAttempt::AttentionLayerQuantizeScale)
     }
 
@@ -2675,7 +3151,9 @@ impl<'network> Attention<'network> {
         network: &NetworkDefinition,
     ) -> Option<Tensor<'network>> {
         check_network!(network, self);
-        let p = self.inner.getNormalizationQuantizeScale();
+        let p = unsafe {
+            trtx_sys::shim::trtx_attention_get_normalization_quantize_scale(self.shim_ptr_const())
+        } as *mut nvinfer1::ITensor;
         if p.is_null() {
             None
         } else {
@@ -2690,16 +3168,22 @@ impl<'network> Attention<'network> {
         type_: DataType,
     ) -> Result<()> {
         check_network!(network, self);
-        self.inner
-            .as_mut()
-            .setNormalizationQuantizeToType(type_.into())
+        (unsafe {
+            trtx_sys::shim::trtx_attention_set_normalization_quantize_to_type(
+                self.shim_ptr(),
+                type_ as i32,
+            )
+        } != 0)
             .ok_or_err(PropertySetAttempt::AttentionLayerQuantizeToType)
     }
 
     /// See [`trtx_sys::nvinfer1::IAttention::getNormalizationQuantizeToType`].
     pub fn normalization_quantize_to_type(&self, network: &NetworkDefinition) -> DataType {
         check_network!(network, self);
-        self.inner.getNormalizationQuantizeToType().into()
+        let raw = unsafe {
+            trtx_sys::shim::trtx_attention_get_normalization_quantize_to_type(self.shim_ptr_const())
+        };
+        unsafe { std::mem::transmute::<i32, DataType>(raw) }
     }
 
     #[deprecated = "use normalization_quantize_to_type instead"]
@@ -2711,14 +3195,16 @@ impl<'network> Attention<'network> {
     pub fn set_metadata(&mut self, network: &mut NetworkDefinition, metadata: &str) -> Result<()> {
         check_network!(network, self);
         let metadata_cstr = CString::new(metadata)?;
-        unsafe { self.inner.as_mut().setMetadata(metadata_cstr.as_ptr()) }
+        (unsafe {
+            trtx_sys::shim::trtx_attention_set_metadata(self.shim_ptr(), metadata_cstr.as_ptr())
+        } != 0)
             .ok_or_err(PropertySetAttempt::AttentionLayerMetadata)
     }
 
     /// See [`trtx_sys::nvinfer1::IAttention::getMetadata`].
     pub fn metadata(&self, network: &NetworkDefinition) -> String {
         check_network!(network, self);
-        let p = self.inner.getMetadata();
+        let p = unsafe { trtx_sys::shim::trtx_attention_get_metadata(self.shim_ptr_const()) };
         if p.is_null() {
             String::new()
         } else {
@@ -2730,9 +3216,7 @@ impl<'network> Attention<'network> {
     /// See [`trtx_sys::nvinfer1::IAttention::setNbRanks`].
     pub fn set_nb_ranks(&mut self, network: &mut NetworkDefinition, nb_ranks: i32) -> Result<()> {
         check_network!(network, self);
-        self.inner
-            .as_mut()
-            .setNbRanks(nb_ranks)
+        (unsafe { trtx_sys::shim::trtx_attention_set_nb_ranks(self.shim_ptr(), nb_ranks) } != 0)
             .ok_or_err(PropertySetAttempt::AttentionLayerNumRanks)
     }
 
@@ -2740,7 +3224,7 @@ impl<'network> Attention<'network> {
     /// See [`trtx_sys::nvinfer1::IAttention::getNbRanks`].
     pub fn nb_ranks(&self, network: &NetworkDefinition) -> i32 {
         check_network!(network, self);
-        self.inner.getNbRanks()
+        unsafe { trtx_sys::shim::trtx_attention_get_nb_ranks(self.shim_ptr_const()) }
     }
 
     #[deprecated = "use nb_ranks instead"]
@@ -2752,6 +3236,16 @@ impl<'network> Attention<'network> {
 // --- Loop boundary layers (ILoop::addRecurrence, addTripLimit, addIterator, addLoopOutput) ---
 
 impl<'network> Loop<'network> {
+    fn shim_ptr(&mut self) -> *mut trtx_sys::shim::TrtxLoop {
+        unsafe {
+            self.inner.as_mut().get_unchecked_mut() as *mut nvinfer1::ILoop
+                as *mut trtx_sys::shim::TrtxLoop
+        }
+    }
+    fn tensor_shim(t: &Tensor) -> *mut trtx_sys::shim::TrtxTensor {
+        t.inner as *mut trtx_sys::shim::TrtxTensor
+    }
+
     /// See [`trtx_sys::nvinfer1::ILoop::addRecurrence`].
     pub fn add_recurrence(
         &mut self,
@@ -2764,7 +3258,12 @@ impl<'network> Loop<'network> {
             "Loop::add_recurrence initial_value={}",
             tensor_dbg(network, initial_value)
         );
-        let layer_ptr = { self.inner.as_mut().addRecurrence(initial_value.pin_mut()) };
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_loop_add_recurrence(
+                self.shim_ptr(),
+                Self::tensor_shim(initial_value),
+            )
+        } as *mut nvinfer1::IRecurrenceLayer;
         RecurrenceLayer::new(network.inner.as_ptr(), layer_ptr)
     }
 
@@ -2781,11 +3280,13 @@ impl<'network> Loop<'network> {
             "Loop::add_trip_limit tensor={} limit={limit:?}",
             tensor_dbg(network, tensor)
         );
-        let layer_ptr = {
-            self.inner
-                .as_mut()
-                .addTripLimit(tensor.pin_mut(), limit.into())
-        };
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_loop_add_trip_limit(
+                self.shim_ptr(),
+                Self::tensor_shim(tensor),
+                limit as i32,
+            )
+        } as *mut nvinfer1::ITripLimitLayer;
         TripLimitLayer::new(network.inner.as_ptr(), layer_ptr)
     }
 
@@ -2803,11 +3304,14 @@ impl<'network> Loop<'network> {
             "Loop::add_iterator tensor={} axis={axis} reverse={reverse}",
             tensor_dbg(network, tensor)
         );
-        let layer_ptr = {
-            self.inner
-                .as_mut()
-                .addIterator(tensor.pin_mut(), axis, reverse)
-        };
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_loop_add_iterator(
+                self.shim_ptr(),
+                Self::tensor_shim(tensor),
+                axis,
+                reverse as i32,
+            )
+        } as *mut nvinfer1::IIteratorLayer;
         IteratorLayer::new(network.inner.as_ptr(), layer_ptr)
     }
 
@@ -2825,10 +3329,14 @@ impl<'network> Loop<'network> {
             "Loop::add_loop_output tensor={} output_kind={output_kind:?} axis={axis}",
             tensor_dbg(network, tensor)
         );
-        let layer_ptr =
-            self.inner
-                .as_mut()
-                .addLoopOutput(tensor.pin_mut(), output_kind.into(), axis);
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_loop_add_loop_output(
+                self.shim_ptr(),
+                Self::tensor_shim(tensor),
+                output_kind as i32,
+                axis,
+            )
+        } as *mut nvinfer1::ILoopOutputLayer;
         LoopOutputLayer::new(network.inner.as_ptr(), layer_ptr)
     }
 }
@@ -2836,6 +3344,16 @@ impl<'network> Loop<'network> {
 // --- IfConditional boundary layers (IIfConditional::setCondition, addInput, addOutput) ---
 
 impl<'network> IfConditional<'network> {
+    fn shim_ptr(&mut self) -> *mut trtx_sys::shim::TrtxIfConditional {
+        unsafe {
+            self.inner.as_mut().get_unchecked_mut() as *mut nvinfer1::IIfConditional
+                as *mut trtx_sys::shim::TrtxIfConditional
+        }
+    }
+    fn tensor_shim(t: &Tensor) -> *mut trtx_sys::shim::TrtxTensor {
+        t.inner as *mut trtx_sys::shim::TrtxTensor
+    }
+
     /// See [`trtx_sys::nvinfer1::IIfConditional::setCondition`].
     pub fn set_condition(
         &mut self,
@@ -2844,7 +3362,12 @@ impl<'network> IfConditional<'network> {
     ) -> Result<ConditionLayer<'network>> {
         check_network!(network, self);
         check_network!(network, condition);
-        let layer_ptr = self.inner.as_mut().setCondition(condition.pin_mut());
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_if_conditional_set_condition(
+                self.shim_ptr(),
+                Self::tensor_shim(condition),
+            )
+        } as *mut nvinfer1::IConditionLayer;
         ConditionLayer::new(network.inner.as_ptr(), layer_ptr)
     }
 
@@ -2860,7 +3383,12 @@ impl<'network> IfConditional<'network> {
             "IfConditional::add_input input={}",
             tensor_dbg(network, input)
         );
-        let layer_ptr = self.inner.as_mut().addInput(input.pin_mut());
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_if_conditional_add_input(
+                self.shim_ptr(),
+                Self::tensor_shim(input),
+            )
+        } as *mut nvinfer1::IIfConditionalInputLayer;
         IfConditionalInputLayer::new(network.inner.as_ptr(), layer_ptr)
     }
 
@@ -2879,10 +3407,13 @@ impl<'network> IfConditional<'network> {
             tensor_dbg(network, true_output),
             tensor_dbg(network, false_output)
         );
-        let layer_ptr = self
-            .inner
-            .as_mut()
-            .addOutput(true_output.pin_mut(), false_output.pin_mut());
+        let layer_ptr = unsafe {
+            trtx_sys::shim::trtx_if_conditional_add_output(
+                self.shim_ptr(),
+                Self::tensor_shim(true_output),
+                Self::tensor_shim(false_output),
+            )
+        } as *mut nvinfer1::IIfConditionalOutputLayer;
         IfConditionalOutputLayer::new(network.inner.as_ptr(), layer_ptr)
     }
 }
@@ -2898,12 +3429,14 @@ impl IteratorLayer<'_> {
     /// See [`trtx_sys::nvinfer1::IIteratorLayer::setAxis`].
     pub fn set_axis(&mut self, network: &mut NetworkDefinition, axis: i32) {
         check_network!(network, self);
-        self.inner.as_mut().setAxis(axis);
+        unsafe { trtx_sys::shim::trtx_iterator_layer_set_axis(self.shim_layer_ptr(), axis) };
     }
     /// See [`trtx_sys::nvinfer1::IIteratorLayer::setReverse`].
     pub fn set_reverse(&mut self, network: &mut NetworkDefinition, reverse: bool) {
         check_network!(network, self);
-        self.inner.as_mut().setReverse(reverse);
+        unsafe {
+            trtx_sys::shim::trtx_iterator_layer_set_reverse(self.shim_layer_ptr(), reverse as i32)
+        };
     }
 }
 
@@ -2913,7 +3446,10 @@ impl LoopOutputLayer<'_> {
     /// See [`trtx_sys::nvinfer1::ILoopOutputLayer::getLoopOutput`].
     pub fn loop_output(&self, network: &NetworkDefinition) -> trtx_sys::nvinfer1::LoopOutput {
         check_network!(network, self);
-        self.inner.as_ref().getLoopOutput()
+        let raw = unsafe {
+            trtx_sys::shim::trtx_loop_output_layer_get_loop_output(self.shim_layer_ptr_const())
+        };
+        unsafe { std::mem::transmute::<i32, trtx_sys::nvinfer1::LoopOutput>(raw) }
     }
 
     #[deprecated = "use loop_output instead"]
@@ -2923,7 +3459,7 @@ impl LoopOutputLayer<'_> {
     /// See [`trtx_sys::nvinfer1::ILoopOutputLayer::setAxis`]. Ignored if output kind is kLAST_VALUE.
     pub fn set_axis(&mut self, network: &mut NetworkDefinition, axis: i32) {
         check_network!(network, self);
-        self.inner.as_mut().setAxis(axis);
+        unsafe { trtx_sys::shim::trtx_loop_output_layer_set_axis(self.shim_layer_ptr(), axis) };
     }
 }
 
@@ -2933,7 +3469,10 @@ impl TripLimitLayer<'_> {
     /// See [`trtx_sys::nvinfer1::ITripLimitLayer::getTripLimit`].
     pub fn trip_limit(&self, network: &NetworkDefinition) -> trtx_sys::nvinfer1::TripLimit {
         check_network!(network, self);
-        self.inner.as_ref().getTripLimit()
+        let raw = unsafe {
+            trtx_sys::shim::trtx_trip_limit_layer_get_trip_limit(self.shim_layer_ptr_const())
+        };
+        unsafe { std::mem::transmute::<i32, trtx_sys::nvinfer1::TripLimit>(raw) }
     }
 
     #[deprecated = "use trip_limit instead"]
@@ -2961,12 +3500,15 @@ impl<'builder> NetworkDefinition<'builder> {
             tensor_dbg(self, bias)
         );
         let axes_bits = axes_mask.to_bits();
-        let ptr = self.inner.pin_mut().addNormalization(
-            input.pin_mut(),
-            scale.pin_mut(),
-            bias.pin_mut(),
-            axes_bits,
-        );
+        let ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_normalization(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                scale.inner as *mut trtx_sys::shim::TrtxTensor,
+                bias.inner as *mut trtx_sys::shim::TrtxTensor,
+                axes_bits,
+            )
+        } as *mut nvinfer1::INormalizationLayer;
         NormalizationLayer::new(self.inner.as_ptr(), ptr)
     }
     /// See [`trtx_sys::nvinfer1::INetworkDefinition::addNormalizationV2`].
@@ -2987,12 +3529,15 @@ impl<'builder> NetworkDefinition<'builder> {
             tensor_dbg(self, bias)
         );
         let axes_bits = axes_mask.to_bits();
-        let ptr = self.inner.pin_mut().addNormalizationV2(
-            input.pin_mut(),
-            scale.pin_mut(),
-            bias.pin_mut(),
-            axes_bits,
-        );
+        let ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_normalization_v2(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                scale.inner as *mut trtx_sys::shim::TrtxTensor,
+                bias.inner as *mut trtx_sys::shim::TrtxTensor,
+                axes_bits,
+            )
+        } as *mut nvinfer1::INormalizationLayer;
         NormalizationLayer::new(self.inner.as_ptr(), ptr)
     }
 
@@ -3016,7 +3561,10 @@ impl<'builder> NetworkDefinition<'builder> {
             .as_trt_error_recorder();
         #[cfg(not(feature = "mock"))]
         unsafe {
-            self.inner.pin_mut().setErrorRecorder(rec)
+            trtx_sys::shim::trtx_network_set_error_recorder(
+                self.shim_net_ptr(),
+                rec as *mut std::ffi::c_void,
+            )
         };
         Ok(())
     }
@@ -3029,10 +3577,13 @@ impl<'builder> NetworkDefinition<'builder> {
         check_network!(self, input);
         check_network!(self, grid);
 
-        let ptr = self
-            .inner
-            .pin_mut()
-            .addGridSample(input.pin_mut(), grid.pin_mut());
+        let ptr = unsafe {
+            trtx_sys::shim::trtx_network_add_grid_sample(
+                self.shim_net_ptr(),
+                input.inner as *mut trtx_sys::shim::TrtxTensor,
+                grid.inner as *mut trtx_sys::shim::TrtxTensor,
+            )
+        } as *mut nvinfer1::IGridSampleLayer;
         GridSampleLayer::new(self.inner.as_ptr(), ptr)
     }
 }
@@ -3045,32 +3596,58 @@ impl<'network> GridSampleLayer<'network> {
         mode: InterpolationMode,
     ) {
         check_network!(network, self);
-        self.inner.as_mut().setInterpolationMode(mode.into());
+        unsafe {
+            trtx_sys::shim::trtx_grid_sample_layer_set_interpolation_mode(
+                self.shim_layer_ptr(),
+                mode as i32,
+            )
+        };
     }
     /// See [nvinfer1::IGridSampleLayer::getInterpolationMode]
     pub fn interpolation_mode(&self, network: &NetworkDefinition) -> InterpolationMode {
         check_network!(network, self);
-        self.inner.getInterpolationMode().into()
+        let raw = unsafe {
+            trtx_sys::shim::trtx_grid_sample_layer_get_interpolation_mode(
+                self.shim_layer_ptr_const(),
+            )
+        };
+        unsafe { std::mem::transmute::<i32, InterpolationMode>(raw) }
     }
     /// See [nvinfer1::IGridSampleLayer::setSampleMode]
     pub fn set_sample_mode(&mut self, network: &mut NetworkDefinition, mode: SampleMode) {
         check_network!(network, self);
-        self.inner.as_mut().setSampleMode(mode.into());
+        unsafe {
+            trtx_sys::shim::trtx_grid_sample_layer_set_sample_mode(
+                self.shim_layer_ptr(),
+                mode as i32,
+            )
+        };
     }
     /// See [nvinfer1::IGridSampleLayer::getSampleMode]
     pub fn sample_mode(&self, network: &NetworkDefinition) -> SampleMode {
         check_network!(network, self);
-        self.inner.getSampleMode().into()
+        let raw = unsafe {
+            trtx_sys::shim::trtx_grid_sample_layer_get_sample_mode(self.shim_layer_ptr_const())
+        };
+        unsafe { std::mem::transmute::<i32, SampleMode>(raw) }
     }
     /// See [nvinfer1::IGridSampleLayer::setAlignCorners]
     pub fn set_align_corners(&mut self, network: &mut NetworkDefinition, align_corners: bool) {
         check_network!(network, self);
-        self.inner.as_mut().setAlignCorners(align_corners);
+        unsafe {
+            trtx_sys::shim::trtx_grid_sample_layer_set_align_corners(
+                self.shim_layer_ptr(),
+                align_corners as i32,
+            )
+        };
     }
     /// See [nvinfer1::IGridSampleLayer::getAlignCorners]
     pub fn align_corners(&self, network: &NetworkDefinition) -> bool {
         check_network!(network, self);
-        self.inner.getAlignCorners()
+        unsafe {
+            trtx_sys::shim::trtx_grid_sample_layer_get_align_corners(self.shim_layer_ptr_const())
+                != 0
+        }
     }
 }
 
@@ -3078,13 +3655,21 @@ impl<'network> CastLayer<'network> {
     /// See [nvinfer1::ICastLayer::setToType]
     pub fn set_to_type(&mut self, network: &mut NetworkDefinition<'_>, data_type: DataType) {
         check_network!(network, self);
-        self.inner.as_mut().setToType(data_type.into())
+        unsafe {
+            trtx_sys::shim::trtx_cast_layer_set_to_type(
+                self.shim_layer_ptr(),
+                data_type as i32,
+            )
+        };
     }
 
     /// See [nvinfer1::ICastLayer::getToType]
     pub fn to_type(&self, network: &NetworkDefinition<'_>) -> DataType {
         check_network!(network, self);
-        self.inner.getToType().into()
+        let raw = unsafe {
+            trtx_sys::shim::trtx_cast_layer_get_to_type(self.shim_layer_ptr_const())
+        };
+        unsafe { std::mem::transmute::<i32, DataType>(raw) }
     }
 }
 

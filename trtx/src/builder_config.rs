@@ -254,7 +254,7 @@ impl<'builder> BuilderConfig<'builder> {
             let idx = unsafe {
                 self.inner
                     .pin_mut()
-                    .addOptimizationProfile(profile.inner.as_mut().get_unchecked_mut())
+                    .addOptimizationProfile(profile.as_autocxx_mut())
             };
             if idx >= 0 {
                 Ok(idx)
