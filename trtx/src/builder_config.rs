@@ -330,11 +330,7 @@ impl<'builder> BuilderConfig<'builder> {
     pub fn set_preview_feature(&mut self, feature: PreviewFeature, enable: bool) {
         #[cfg(not(feature = "mock"))]
         unsafe {
-            shim::trtx_builder_config_set_preview_feature(
-                self.inner,
-                feature as i32,
-                enable as i32,
-            )
+            shim::trtx_builder_config_set_preview_feature(self.inner, feature as i32, enable as i32)
         };
     }
 

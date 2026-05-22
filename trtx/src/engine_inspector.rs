@@ -33,8 +33,9 @@ impl<'engine> EngineInspector<'engine> {
         layer_index: i32,
         format: LayerInformationFormat,
     ) -> Result<String> {
-        let ptr =
-            unsafe { trtx_engine_inspector_get_layer_information(self.inner, layer_index, format as i32) };
+        let ptr = unsafe {
+            trtx_engine_inspector_get_layer_information(self.inner, layer_index, format as i32)
+        };
         if ptr.is_null() {
             return Err(Error::Runtime(
                 "Could not get layer information".to_string(),

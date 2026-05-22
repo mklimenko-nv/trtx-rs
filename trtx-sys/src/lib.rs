@@ -56,12 +56,12 @@ pub mod shim {
 pub use enums::{
     ActivationType, AttentionNormalizationOp, BuilderFlag, CumulativeOperation, DataType,
     DeviceType, ElementWiseOperation, EngineCapability, ErrorCode, GatherMode,
-    HardwareCompatibilityLevel, InterpolationMode, LayerInformationFormat, LayerType,
-    LoopOutput, MatrixOperation, MemoryPoolType, OptProfileSelector, PaddingMode, PoolingType,
-    PreviewFeature, ProfilingVerbosity, ReduceOperation, ResizeCoordinateTransformation,
-    ResizeRoundMode, ResizeSelector, RuntimePlatform, SampleMode, ScaleMode, ScatterMode,
-    SeekPosition, SerializationFlag, TensorFormat, TensorIOMode, TensorLocation,
-    TilingOptimizationLevel, TopKOperation, TripLimit, UnaryOperation, WeightsRole,
+    HardwareCompatibilityLevel, InterpolationMode, LayerInformationFormat, LayerType, LoopOutput,
+    MatrixOperation, MemoryPoolType, OptProfileSelector, PaddingMode, PoolingType, PreviewFeature,
+    ProfilingVerbosity, ReduceOperation, ResizeCoordinateTransformation, ResizeRoundMode,
+    ResizeSelector, RuntimePlatform, SampleMode, ScaleMode, ScatterMode, SeekPosition,
+    SerializationFlag, TensorFormat, TensorIOMode, TensorLocation, TilingOptimizationLevel,
+    TopKOperation, TripLimit, UnaryOperation, WeightsRole,
 };
 
 #[cfg(not(feature = "enterprise"))]

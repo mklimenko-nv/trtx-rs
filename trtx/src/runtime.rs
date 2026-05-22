@@ -7,9 +7,7 @@ use std::marker::PhantomData;
 
 use log::trace;
 use trtx_sys::nvinfer1;
-use trtx_sys::shim::{
-    trtx_runtime_deserialize_cuda_engine, trtx_runtime_destroy, TrtxRuntime,
-};
+use trtx_sys::shim::{trtx_runtime_deserialize_cuda_engine, trtx_runtime_destroy, TrtxRuntime};
 
 pub use crate::cuda_engine::CudaEngine;
 pub use crate::engine_inspector::EngineInspector;

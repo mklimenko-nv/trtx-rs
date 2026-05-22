@@ -14,8 +14,8 @@ use std::pin::Pin;
 use trtx_sys::nvinfer1;
 use trtx_sys::shim::{
     trtx_builder_build_serialized_network, trtx_builder_create_builder_config,
-    trtx_builder_create_network_v2, trtx_builder_create_optimization_profile,
-    trtx_builder_destroy, trtx_builder_set_error_recorder, TrtxBuilder,
+    trtx_builder_create_network_v2, trtx_builder_create_optimization_profile, trtx_builder_destroy,
+    trtx_builder_set_error_recorder, TrtxBuilder,
 };
 
 /// Network definition builder flags
@@ -103,8 +103,8 @@ impl<'builder> Builder<'builder> {
         if cfg!(feature = "mock") {
             Ok(NetworkDefinition::from_ptr(std::ptr::null_mut()))
         } else {
-            let network_ptr =
-                unsafe { trtx_builder_create_network_v2(self.inner, flags) } as *mut nvinfer1::INetworkDefinition;
+            let network_ptr = unsafe { trtx_builder_create_network_v2(self.inner, flags) }
+                as *mut nvinfer1::INetworkDefinition;
             if network_ptr.is_null() {
                 return Err(Error::Runtime("Failed to create network".to_string()));
             }
@@ -114,8 +114,8 @@ impl<'builder> Builder<'builder> {
 
     pub fn create_config(&'_ mut self) -> Result<BuilderConfig<'builder>> {
         #[cfg(not(feature = "mock"))]
-        let config_ptr =
-            unsafe { trtx_builder_create_builder_config(self.inner) } as *mut nvinfer1::IBuilderConfig;
+        let config_ptr = unsafe { trtx_builder_create_builder_config(self.inner) }
+            as *mut nvinfer1::IBuilderConfig;
         #[cfg(feature = "mock")]
         let config_ptr = std::ptr::null_mut();
         BuilderConfig::new(config_ptr)
@@ -151,13 +151,12 @@ impl<'builder> Builder<'builder> {
     }
 
     pub fn creata_optimization_profile(&mut self) -> Result<OptimizationProfile<'builder>> {
-        let profile_ptr =
-            unsafe { trtx_builder_create_optimization_profile(self.inner) }
-                as *mut nvinfer1::IOptimizationProfile;
+        let profile_ptr = unsafe { trtx_builder_create_optimization_profile(self.inner) }
+            as *mut nvinfer1::IOptimizationProfile;
         let profile = unsafe {
-            profile_ptr
-                .as_mut()
-                .ok_or_else(|| Error::Runtime("Failed to create optimization profile".to_string()))?
+            profile_ptr.as_mut().ok_or_else(|| {
+                Error::Runtime("Failed to create optimization profile".to_string())
+            })?
         };
         Ok(OptimizationProfile::from_raw(profile))
     }

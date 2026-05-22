@@ -1,10 +1,9 @@
 use crate::{network::check_network, Error, NetworkDefinition, Result};
 use trtx_sys::shim::{
     trtx_tensor_get_dimensions, trtx_tensor_get_name, trtx_tensor_get_type,
-    trtx_tensor_is_execution_tensor, trtx_tensor_is_network_input,
-    trtx_tensor_is_network_output, trtx_tensor_is_shape_tensor, trtx_tensor_set_allowed_formats,
-    trtx_tensor_set_dimension_name, trtx_tensor_set_dimensions, trtx_tensor_set_name, TrtxDims,
-    TrtxTensor,
+    trtx_tensor_is_execution_tensor, trtx_tensor_is_network_input, trtx_tensor_is_network_output,
+    trtx_tensor_is_shape_tensor, trtx_tensor_set_allowed_formats, trtx_tensor_set_dimension_name,
+    trtx_tensor_set_dimensions, trtx_tensor_set_name, TrtxDims, TrtxTensor,
 };
 use trtx_sys::{nvinfer1, DataType, Dims64};
 

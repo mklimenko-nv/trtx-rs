@@ -127,7 +127,8 @@ impl<'a> ExecutionContext<'a> {
     /// See [nvinfer1::IExecutionContext::getTensorStrides].
     pub fn tensor_strides(&self, name: &str) -> Result<nvinfer1::Dims64> {
         let name = CString::new(name)?;
-        let td = unsafe { shim::trtx_execution_context_get_tensor_strides(self.inner, name.as_ptr()) };
+        let td =
+            unsafe { shim::trtx_execution_context_get_tensor_strides(self.inner, name.as_ptr()) };
         Ok(trtx_to_dims(td))
     }
 
@@ -154,7 +155,8 @@ impl<'a> ExecutionContext<'a> {
     /// See [nvinfer1::IExecutionContext::getTensorShape].
     pub fn tensor_shape(&self, name: &str) -> Result<nvinfer1::Dims64> {
         let name = CString::new(name)?;
-        let td = unsafe { shim::trtx_execution_context_get_tensor_shape(self.inner, name.as_ptr()) };
+        let td =
+            unsafe { shim::trtx_execution_context_get_tensor_shape(self.inner, name.as_ptr()) };
         Ok(trtx_to_dims(td))
     }
 
@@ -177,7 +179,10 @@ impl<'a> ExecutionContext<'a> {
             .as_trt_error_recorder();
         #[cfg(not(feature = "mock"))]
         unsafe {
-            shim::trtx_execution_context_set_error_recorder(self.inner, rec as *mut std::ffi::c_void)
+            shim::trtx_execution_context_set_error_recorder(
+                self.inner,
+                rec as *mut std::ffi::c_void,
+            )
         };
         Ok(())
     }
@@ -282,9 +287,7 @@ impl<'a> ExecutionContext<'a> {
     /// See [nvinfer1::IExecutionContext::getDebugState].
     pub fn tensor_debug_state(&self, name: &str) -> Result<bool> {
         let name = CString::new(name)?;
-        Ok(unsafe {
-            shim::trtx_execution_context_get_debug_state(self.inner, name.as_ptr()) != 0
-        })
+        Ok(unsafe { shim::trtx_execution_context_get_debug_state(self.inner, name.as_ptr()) != 0 })
     }
 
     /// See [nvinfer1::IExecutionContext::setAllTensorsDebugState].
@@ -368,11 +371,8 @@ impl<'a> ExecutionContext<'a> {
     ) -> Result<bool> {
         let name = CString::new(name)?;
         Ok(unsafe {
-            shim::trtx_execution_context_set_output_tensor_address(
-                self.inner,
-                name.as_ptr(),
-                data,
-            ) != 0
+            shim::trtx_execution_context_set_output_tensor_address(self.inner, name.as_ptr(), data)
+                != 0
         })
     }
 
@@ -387,11 +387,8 @@ impl<'a> ExecutionContext<'a> {
     ) -> Result<bool> {
         let name = CString::new(name)?;
         Ok(unsafe {
-            shim::trtx_execution_context_set_input_tensor_address(
-                self.inner,
-                name.as_ptr(),
-                data,
-            ) != 0
+            shim::trtx_execution_context_set_input_tensor_address(self.inner, name.as_ptr(), data)
+                != 0
         })
     }
 
@@ -413,9 +410,7 @@ impl<'a> ExecutionContext<'a> {
     /// # Safety
     /// `event` must be a valid CUDA event.
     pub unsafe fn set_input_consumed_event(&mut self, event: *mut std::ffi::c_void) -> bool {
-        unsafe {
-            shim::trtx_execution_context_set_input_consumed_event(self.inner, event) != 0
-        }
+        unsafe { shim::trtx_execution_context_set_input_consumed_event(self.inner, event) != 0 }
     }
 
     /// See [nvinfer1::IExecutionContext::getInputConsumedEvent].
@@ -426,9 +421,7 @@ impl<'a> ExecutionContext<'a> {
     /// See [nvinfer1::IExecutionContext::getMaxOutputSize].
     pub fn max_output_size(&self, name: &str) -> Result<i64> {
         let name = CString::new(name)?;
-        Ok(unsafe {
-            shim::trtx_execution_context_get_max_output_size(self.inner, name.as_ptr())
-        })
+        Ok(unsafe { shim::trtx_execution_context_get_max_output_size(self.inner, name.as_ptr()) })
     }
 
     /// See [nvinfer1::IExecutionContext::setPersistentCacheLimit].

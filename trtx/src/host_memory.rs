@@ -7,8 +7,8 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use trtx_sys::nvinfer1;
 use trtx_sys::shim::{
-    trtx_host_memory_data, trtx_host_memory_destroy, trtx_host_memory_size,
-    trtx_host_memory_type, TrtxHostMemory,
+    trtx_host_memory_data, trtx_host_memory_destroy, trtx_host_memory_size, trtx_host_memory_type,
+    TrtxHostMemory,
 };
 use trtx_sys::DataType;
 

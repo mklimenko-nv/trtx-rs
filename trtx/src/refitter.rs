@@ -259,7 +259,11 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
     ) -> Result<()> {
         let name_cstr = CString::new(name)?;
         let ok = unsafe {
-            shim::trtx_refitter_set_named_weights(self.inner.0, name_cstr.as_ptr(), weights.as_trtx())
+            shim::trtx_refitter_set_named_weights(
+                self.inner.0,
+                name_cstr.as_ptr(),
+                weights.as_trtx(),
+            )
         };
         if ok != 0 {
             Ok(())
@@ -399,7 +403,8 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
     /// Get the location for weights associated with the given name.
     pub fn weights_location(&self, weights_name: &str) -> nvinfer1::TensorLocation {
         let name_cstr = CString::new(weights_name).expect("name contains null");
-        let raw = unsafe { shim::trtx_refitter_get_weights_location(self.inner.0, name_cstr.as_ptr()) };
+        let raw =
+            unsafe { shim::trtx_refitter_get_weights_location(self.inner.0, name_cstr.as_ptr()) };
         unsafe { std::mem::transmute::<i32, nvinfer1::TensorLocation>(raw) }
     }
 
@@ -452,7 +457,8 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
     /// Get the weights prototype (type and count) for the given name.
     pub fn weights_prototype(&self, weights_name: &str) -> nvinfer1::Weights {
         let name_cstr = CString::new(weights_name).expect("name contains null");
-        let td = unsafe { shim::trtx_refitter_get_weights_prototype(self.inner.0, name_cstr.as_ptr()) };
+        let td =
+            unsafe { shim::trtx_refitter_get_weights_prototype(self.inner.0, name_cstr.as_ptr()) };
         trtx_to_weights(td)
     }
 
@@ -461,7 +467,6 @@ impl<'logger, 'engine> Refitter<'logger, 'engine> {
         self.weights_prototype(weights_name)
     }
 }
-
 
 #[cfg(test)]
 #[cfg(not(feature = "mock_runtime"))]

@@ -146,7 +146,8 @@ impl<'engine> CudaEngine<'engine> {
     /// See [`nvinfer1::ICudaEngine::getTensorShape`].
     pub fn tensor_shape(&self, name: &str) -> Result<Vec<i64>> {
         let name_cstr = std::ffi::CString::new(name)?;
-        let dims = unsafe { shim::trtx_cuda_engine_get_tensor_shape(self.inner, name_cstr.as_ptr()) };
+        let dims =
+            unsafe { shim::trtx_cuda_engine_get_tensor_shape(self.inner, name_cstr.as_ptr()) };
         let nb_dims = dims.nb_dims as usize;
         if nb_dims > 8 {
             return Err(Error::Runtime("Tensor has too many dimensions".to_string()));
@@ -158,7 +159,9 @@ impl<'engine> CudaEngine<'engine> {
     pub fn tensor_data_type(&self, name: &str) -> Result<DataType> {
         if cfg!(not(feature = "mock_runtime")) {
             let name_cstr = std::ffi::CString::new(name)?;
-            let raw = unsafe { shim::trtx_cuda_engine_get_tensor_data_type(self.inner, name_cstr.as_ptr()) };
+            let raw = unsafe {
+                shim::trtx_cuda_engine_get_tensor_data_type(self.inner, name_cstr.as_ptr())
+            };
             Ok(unsafe { std::mem::transmute::<i32, DataType>(raw) })
         } else {
             Ok(DataType::kFLOAT)
@@ -183,21 +186,24 @@ impl<'engine> CudaEngine<'engine> {
     /// See [`nvinfer1::ICudaEngine::getTensorIOMode`].
     pub fn tensor_io_mode(&self, name: &str) -> Result<TensorIOMode> {
         let name_cstr = std::ffi::CString::new(name)?;
-        let raw = unsafe { shim::trtx_cuda_engine_get_tensor_io_mode(self.inner, name_cstr.as_ptr()) };
+        let raw =
+            unsafe { shim::trtx_cuda_engine_get_tensor_io_mode(self.inner, name_cstr.as_ptr()) };
         Ok(unsafe { std::mem::transmute::<i32, TensorIOMode>(raw) })
     }
 
     /// See [`nvinfer1::ICudaEngine::getTensorLocation`].
     pub fn tensor_location(&self, name: &str) -> Result<TensorLocation> {
         let name_cstr = std::ffi::CString::new(name)?;
-        let raw = unsafe { shim::trtx_cuda_engine_get_tensor_location(self.inner, name_cstr.as_ptr()) };
+        let raw =
+            unsafe { shim::trtx_cuda_engine_get_tensor_location(self.inner, name_cstr.as_ptr()) };
         Ok(unsafe { std::mem::transmute::<i32, TensorLocation>(raw) })
     }
 
     /// See [`nvinfer1::ICudaEngine::getTensorFormat`].
     pub fn tensor_format(&self, name: &str) -> Result<TensorFormat> {
         let name_cstr = std::ffi::CString::new(name)?;
-        let raw = unsafe { shim::trtx_cuda_engine_get_tensor_format(self.inner, name_cstr.as_ptr()) };
+        let raw =
+            unsafe { shim::trtx_cuda_engine_get_tensor_format(self.inner, name_cstr.as_ptr()) };
         Ok(unsafe { std::mem::transmute::<i32, TensorFormat>(raw) })
     }
 
@@ -221,8 +227,9 @@ impl<'engine> CudaEngine<'engine> {
     /// See [`nvinfer1::ICudaEngine::getTensorFormatDesc`].
     pub fn tensor_format_desc(&self, name: &str) -> Result<String> {
         let name_cstr = std::ffi::CString::new(name)?;
-        let ptr =
-            unsafe { shim::trtx_cuda_engine_get_tensor_format_desc(self.inner, name_cstr.as_ptr()) };
+        let ptr = unsafe {
+            shim::trtx_cuda_engine_get_tensor_format_desc(self.inner, name_cstr.as_ptr())
+        };
         if ptr.is_null() {
             return Ok(String::new());
         }
@@ -271,7 +278,10 @@ impl<'engine> CudaEngine<'engine> {
         {
             let name_cstr = std::ffi::CString::new(name)?;
             Ok(unsafe {
-                shim::trtx_cuda_engine_get_tensor_bytes_per_component(self.inner, name_cstr.as_ptr())
+                shim::trtx_cuda_engine_get_tensor_bytes_per_component(
+                    self.inner,
+                    name_cstr.as_ptr(),
+                )
             })
         }
         #[cfg(feature = "mock_runtime")]
@@ -304,7 +314,10 @@ impl<'engine> CudaEngine<'engine> {
         {
             let name_cstr = std::ffi::CString::new(name)?;
             Ok(unsafe {
-                shim::trtx_cuda_engine_get_tensor_components_per_element(self.inner, name_cstr.as_ptr())
+                shim::trtx_cuda_engine_get_tensor_components_per_element(
+                    self.inner,
+                    name_cstr.as_ptr(),
+                )
             })
         }
         #[cfg(feature = "mock_runtime")]
@@ -395,9 +408,9 @@ impl<'engine> CudaEngine<'engine> {
         config: &mut SerializationConfig,
     ) -> Result<HostMemory<'engine>> {
         if !cfg!(feature = "mock_runtime") {
-            let host_mem = unsafe {
-                shim::trtx_cuda_engine_serialize_with_config(self.inner, config.inner)
-            } as *mut nvinfer1::IHostMemory;
+            let host_mem =
+                unsafe { shim::trtx_cuda_engine_serialize_with_config(self.inner, config.inner) }
+                    as *mut nvinfer1::IHostMemory;
             if host_mem.is_null() {
                 return Err(Error::Runtime(
                     "Failed to serialize ICudaEngine with config".to_string(),
@@ -412,7 +425,9 @@ impl<'engine> CudaEngine<'engine> {
     /// See [`nvinfer1::ICudaEngine::isShapeInferenceIO`].
     pub fn is_shape_inference_io(&self, name: &str) -> Result<bool> {
         let name_cstr = std::ffi::CString::new(name)?;
-        Ok(unsafe { shim::trtx_cuda_engine_is_shape_inference_io(self.inner, name_cstr.as_ptr()) != 0 })
+        Ok(unsafe {
+            shim::trtx_cuda_engine_is_shape_inference_io(self.inner, name_cstr.as_ptr()) != 0
+        })
     }
 
     /// Returns an iterator over all IO tensor names.
