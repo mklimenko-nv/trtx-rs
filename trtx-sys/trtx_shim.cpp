@@ -1226,6 +1226,9 @@ TrtxLayer *trtx_network_add_grid_sample(TrtxNetworkDefinition *net, TrtxTensor *
     return reinterpret_cast<TrtxLayer *>(as_net(net)->addGridSample(
         tensor_ref(input), tensor_ref(grid)));
 }
+void trtx_network_destroy(TrtxNetworkDefinition *net) {
+    delete as_net(net);
+}
 
 /* -------------------------------------------------------------------------- */
 /* IBuilder                                                                   */

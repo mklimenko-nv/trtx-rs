@@ -136,7 +136,7 @@ impl<'builder> Builder<'builder> {
             let serialized_engine = unsafe {
                 trtx_builder_build_serialized_network(
                     self.inner,
-                    network.inner.as_mut_ptr() as *mut trtx_sys::shim::TrtxNetworkDefinition,
+                    network.inner_as_mut_ptr() as *mut trtx_sys::shim::TrtxNetworkDefinition,
                     config.inner,
                 )
             } as *mut nvinfer1::IHostMemory;

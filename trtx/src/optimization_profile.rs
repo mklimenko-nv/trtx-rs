@@ -46,12 +46,6 @@ impl<'builder> OptimizationProfile<'builder> {
         }
     }
 
-    /// Pointer expected by autocxx-bound APIs that still take
-    /// `&mut nvinfer1::IOptimizationProfile`. Removed once IBuilderConfig migrates.
-    pub(crate) fn as_autocxx_mut(&mut self) -> &mut nvinfer1::IOptimizationProfile {
-        unsafe { &mut *(self.inner as *mut nvinfer1::IOptimizationProfile) }
-    }
-
     /// See [nvinfer1::IOptimizationProfile::getDimensions]
     pub fn dimensions(&self, input_name: &str, select: OptProfileSelector) -> Dims64 {
         let input_name_c =

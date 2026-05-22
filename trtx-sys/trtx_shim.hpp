@@ -446,6 +446,7 @@ TrtxLayer *trtx_network_add_normalization(
 TrtxLayer *trtx_network_add_normalization_v2(
     TrtxNetworkDefinition *net, TrtxTensor *input, TrtxTensor *scale, TrtxTensor *bias, uint32_t axes_mask);
 TrtxLayer *trtx_network_add_grid_sample(TrtxNetworkDefinition *net, TrtxTensor *input, TrtxTensor *grid);
+void trtx_network_destroy(TrtxNetworkDefinition *net);
 
 /* ============================================================================
  * IBuilder - https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_i_builder.html

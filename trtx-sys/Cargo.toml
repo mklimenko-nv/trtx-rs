@@ -12,7 +12,6 @@ keywords = ["tensorrt", "inference", "nvidia", "ffi"]
 categories = ["external-ffi-bindings"]
 
 [build-dependencies]
-autocxx-build = "0.30"
 bindgen = "0.72"
 cc = "1.0"
 regex = "1.0"
@@ -28,7 +27,3 @@ v_1_3 = []
 v_1_4 = []
 # the non-RTX version of TensorRT (mainly for debugging/validating TensorRT RTX)
 enterprise = []
-
-[dependencies]
-autocxx = "0.30"
-cxx = "1.0"

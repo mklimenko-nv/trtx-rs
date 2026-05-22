@@ -1,5 +1,3 @@
-use std::pin::Pin;
-
 use crate::{network::check_network, Error, NetworkDefinition, Result};
 use trtx_sys::shim::{
     trtx_tensor_get_dimensions, trtx_tensor_get_name, trtx_tensor_get_type,
@@ -12,10 +10,7 @@ use trtx_sys::{nvinfer1, DataType, Dims64};
 
 /// [`trtx_sys::nvinfer1::ITensor`] — C++ [`nvinfer1::ITensor`](https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/_static/cpp-api/classnvinfer1_1_1_i_tensor.html).
 ///
-/// The inner pointer is the autocxx-typed `*mut nvinfer1::ITensor` for now so
-/// callers inside [`crate::network`] can continue passing tensors into the
-/// still-autocxx-bound layer methods (`pin_mut()` / `as_ref()`). The public
-/// API in this file talks to the C shim by casting to [`TrtxTensor`].
+/// Stored as a raw pointer; tensors are owned by the parent [`NetworkDefinition`].
 #[derive(Clone, Copy)]
 pub struct Tensor<'network> {
     pub(crate) inner: *mut nvinfer1::ITensor,
@@ -35,18 +30,6 @@ impl Tensor<'_> {
                 network: network.as_ref().unwrap(),
             })
         }
-    }
-
-    #[allow(clippy::mut_from_ref)]
-    pub(crate) fn pin_mut(&self) -> Pin<&mut nvinfer1::ITensor> {
-        unsafe { Pin::new_unchecked(self.inner.as_mut().unwrap()) }
-    }
-    pub(crate) fn as_ref(&self) -> &nvinfer1::ITensor {
-        unsafe { self.inner.as_ref().unwrap() }
-    }
-    #[allow(clippy::mut_from_ref)]
-    pub(crate) fn as_mut(&self) -> &mut nvinfer1::ITensor {
-        unsafe { self.inner.as_mut().unwrap() }
     }
 
     fn shim(&self) -> *mut TrtxTensor {

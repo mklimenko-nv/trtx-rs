@@ -52,7 +52,7 @@ impl<'parser> OnnxParser<'parser> {
     pub fn new(mut network: NetworkDefinition<'parser>, logger: &Logger) -> Result<Self> {
         #[cfg(not(feature = "mock"))]
         {
-            let network_ptr = network.inner.as_mut_ptr();
+            let network_ptr = network.inner_as_mut_ptr();
             let logger_ptr = logger.as_logger_ptr();
             let parser_ptr = {
                 #[cfg(feature = "link_tensorrt_onnxparser")]

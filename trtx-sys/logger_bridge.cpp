@@ -71,7 +71,7 @@ public:
   RustLoggerImpl(RustLogCallback callback, void *user_data)
       : callback_(callback), user_data_(user_data) {}
 
-  void log(int32_t severity, const char *msg) noexcept override {
+  void log(Severity severity, nvinfer1::AsciiChar const *msg) noexcept override {
     if (callback_) {
       callback_(user_data_, static_cast<int32_t>(severity), msg);
     }
@@ -373,8 +373,8 @@ public:
   mutable std::string m_lastDesc;
 
   int32_t getNbErrors() const noexcept override { return m_getNbErrors(self); }
-  int32_t getErrorCode(int32_t errorIdx) const noexcept override {
-    return m_getErrorCode(self, errorIdx);
+  ErrorCode getErrorCode(int32_t errorIdx) const noexcept override {
+    return static_cast<ErrorCode>(m_getErrorCode(self, errorIdx));
   }
   ErrorDesc getErrorDesc(int32_t errorIdx) const noexcept override {
     char buf[128];
@@ -384,8 +384,8 @@ public:
   }
   bool hasOverflowed() const noexcept override { return m_hasOverflowed(self); }
   void clear() noexcept override { m_clear(self); }
-  bool reportError(int32_t val, ErrorDesc desc) noexcept override {
-    return m_reportError(self, val, desc);
+  bool reportError(ErrorCode val, ErrorDesc desc) noexcept override {
+    return m_reportError(self, static_cast<int32_t>(val), desc);
   }
   RefCount incRefCount() noexcept override { return m_incRefCount(self); }
   RefCount decRefCount() noexcept override { return m_decRefCount(self); }

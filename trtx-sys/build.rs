@@ -6,10 +6,6 @@ use std::path::{Path, PathBuf};
 use bindgen::EnumVariation;
 use regex::Regex;
 
-/// Writes `contents` only if the file is missing or differs. Avoids bumping mtimes when the
-/// build script re-runs unchanged; autocxx emits `cargo:rerun-if-changed` for headers under
-/// `OUT_DIR`, and rewriting them every run made Cargo think those outputs changed after the
-/// previous fingerprint (perpetual rebuild loop).
 /// Parsed from an RTX SDK `NvInferVersion.h` (`TRT_*_RTX` defines).
 #[derive(Clone, Copy, Debug)]
 struct RtxHeaderVersion {
@@ -43,6 +39,8 @@ fn trt_version_suffix_from_feature_flags() -> &'static str {
     }
 }
 
+/// Writes `contents` only if the file is missing or differs. Avoids bumping
+/// mtimes when the build script re-runs unchanged.
 fn write_if_changed(path: &Path, contents: &[u8]) {
     let unchanged = std::fs::read(path)
         .map(|existing| existing == contents)
@@ -51,71 +49,6 @@ fn write_if_changed(path: &Path, contents: &[u8]) {
         let mut file = File::create(path).unwrap();
         file.write_all(contents).unwrap();
     }
-}
-
-/// Creates a folder in `out_dir`, copies headers from `trt_dir` with transformations applied,
-/// and returns the path to the new folder. Original headers are never modified.
-fn prepare_transformed_headers(header_dir: &Path, out_dir: &Path) -> PathBuf {
-    let doxy_regex = Regex::new(r"\\(\w+)").unwrap();
-    let warn_regex = Regex::new(r"\\warning (.*)$").unwrap();
-    let see_regex = Regex::new(r"\\see ([`\w:()]+)").unwrap();
-    let param_regex = Regex::new(r"\\param ([\w:()]+)").unwrap();
-    let comment_indent_regex = Regex::new(r"(///\ )(\ +)").unwrap();
-    let http_link_regex = Regex::new(r"https:\/\/[\w.\/\-#]+").unwrap();
-
-    let transformed_dir = out_dir.join("trtx_transformed_headers");
-    std::fs::create_dir_all(&transformed_dir).expect("Failed to create transformed headers dir");
-
-    for entry in std::fs::read_dir(header_dir).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        if path.is_file() {
-            let replaced = std::fs::read_to_string(&path).unwrap();
-            let replaced = warn_regex.replace_all(&replaced, "<div class=\"warning\"> $1 </div>");
-            let replaced = see_regex.replace_all(&replaced, "See [`$1`]");
-            let replaced = param_regex.replace_all(&replaced, "- `$1`");
-            let replaced = http_link_regex.replace_all(&replaced, "<$0>");
-            let replaced = replaced
-                .replace("std::size_t", "size_t")
-                // workaround autocxx limitation where there can't be the same type in different
-                // namespaces
-                .replace("namespace v_1_0", "inline namespace v_1_0")
-                .replace("namespace impl", "inline namespace impl")
-                .replace("ErrorCode getErrorCode", "int32_t getErrorCode")
-                .replace(
-                    "bool reportError(ErrorCode val",
-                    "bool reportError(int32_t val",
-                )
-                .replace(
-                    "void log(Severity severity, AsciiChar const* msg)",
-                    "void log(int32_t severity, char const* msg)",
-                )
-                .replace("//!", "///")
-                .replace(r"\returns", " - Returns ");
-            let replaced = doxy_regex.replace_all(&replaced, "");
-            // We need to declare everything added after v_1_3 because we can't do features for
-            // autocxx
-            let replaced = "#include <cstdint>\n".to_string()
-                + &replaced
-                + r#"
-namespace nvinfer1 {
-    class IMoELayer;
-    class IDistCollectiveLayer;
-    enum class ComputeCapability : int32_t;
-}"#;
-
-            // trimming of indentation is necessary, so that rustdoc doesn't interpret
-            // indented sections as Rust code.
-            let replaced = comment_indent_regex
-                .replace_all(&replaced, "$1")
-                .replace("\r\n", "\n");
-
-            let out_file = transformed_dir.join(path.file_name().unwrap());
-            write_if_changed(&out_file, replaced.as_bytes());
-        }
-    }
-
-    transformed_dir
 }
 
 /// Generate Rust FFI bindings for the flat C shim defined in `trtx_shim.hpp`.
@@ -143,7 +76,7 @@ fn generate_shim_bindings(crate_root: &str, out_path: &Path) {
     write_if_changed(&out_file, src.as_bytes());
 }
 
-/// Generate enum bindings from NvInfer.h using bindgen (replaces generate_debug_enum.sh).
+/// Generate enum bindings from NvInfer.h using bindgen.
 fn generate_enum_bindings(crate_root: &str, out_path: &Path, include_dir: &Path) {
     let header = include_dir.join("NvInfer.h").to_string_lossy().to_string();
     let cuda_shim = format!("{crate_root}/TensorRT-Headers");
@@ -212,12 +145,6 @@ fn generate_enum_bindings(crate_root: &str, out_path: &Path, include_dir: &Path)
 }
 
 fn main() {
-    // RUST_LOG makes autocxx unbearably slow. RUST_LOG unusually intended for running the program
-    // not building it
-    unsafe {
-        std::env::remove_var("RUST_LOG");
-    }
-
     let out_path = PathBuf::from(env::var("OUT_DIR").unwrap());
     let crate_root = env::var("CARGO_MANIFEST_DIR").unwrap();
     let link_trt = env::var("CARGO_FEATURE_LINK_TENSORRT_RTX").is_ok();
@@ -295,9 +222,7 @@ fn main() {
     // Generate enum bindings from NvInfer.h (used in both mock and real builds)
     generate_enum_bindings(&crate_root, &out_path, &include_dir);
 
-    // Generate Rust FFI bindings for the new C shim (trtx_shim.hpp).
-    // This is the replacement for autocxx and is currently being filled in
-    // one class at a time; both code paths coexist during migration.
+    // Generate Rust FFI bindings for the C shim
     generate_shim_bindings(&crate_root, &out_path);
 
     // Check if we're in mock mode
@@ -308,11 +233,6 @@ fn main() {
     println!("cargo:rerun-if-changed=logger_bridge.cpp");
     println!("cargo:rerun-if-changed=trtx_shim.hpp");
     println!("cargo:rerun-if-changed=trtx_shim.cpp");
-    println!("cargo:rerun-if-env-changed=CUDA_ROOT");
-    println!("cargo:rerun-if-env-changed=LIBCLANG_PATH");
-
-    let transformed_include_dir = prepare_transformed_headers(&include_dir, &out_path);
-    let transformed_include_dir_str = transformed_include_dir.to_string_lossy();
 
     if let Some(lib_dir) = lib_dir {
         println!("cargo:rustc-link-search=native={}", lib_dir);
@@ -332,16 +252,17 @@ fn main() {
         }
     }
 
-    // Build logger bridge + flat C shim. Both files are compiled into the same
-    // static library; logger_bridge.cpp is the original autocxx-era bridge
-    // (callbacks, factories) and trtx_shim.cpp is the replacement layer being
-    // built up class-by-class.
+    // Compile the C++ shim. `logger_bridge.cpp` provides the callback
+    // subclasses + factory wrappers (ILogger, IProgressMonitor, IGpuAllocator,
+    // IErrorRecorder, IProfiler, IDebugListener, createInferBuilder/Runtime/
+    // Refitter, createParser). `trtx_shim.cpp` provides the flat C wrappers
+    // around every TensorRT method used by the safe `trtx` crate.
     let mut cc_build = cc::Build::new();
     cc_build
         .cpp(true)
         .file("logger_bridge.cpp")
         .file("trtx_shim.cpp")
-        .include(&transformed_include_dir)
+        .include(&include_dir)
         .include(&cuda_shim_include_dir);
 
     if is_mock {
@@ -354,48 +275,15 @@ fn main() {
         cc_build.define("TRTX_LINK_TENSORRT_ONNXPARSER", "1");
     }
 
-    // Use correct C++17 flag based on compiler
     if cfg!(target_os = "windows") && cfg!(target_env = "msvc") {
         cc_build.flag("/std:c++17");
-        cc_build.flag("/wd4100"); // Disable unused parameter warning on MSVC
-        cc_build.flag("/wd4996"); // Disable deprecated declaration warning on MSVC
+        cc_build.flag("/wd4100"); // unused parameter
+        cc_build.flag("/wd4996"); // deprecated declarations
     } else {
         cc_build.flag("-std=c++17");
-        cc_build.flag("-Wno-unused-parameter"); // Suppress unused parameter warnings
-        cc_build.flag("-Wno-deprecated-declarations"); // Suppress deprecated warnings
+        cc_build.flag("-Wno-unused-parameter");
+        cc_build.flag("-Wno-deprecated-declarations");
     }
 
-    cc_build.compile("trtx_logger_bridge");
-
-    // Build autocxx bindings for main TensorRT API
-    // Prepare CUDA include paths for autocxx clang parser
-    let clang_args = vec![
-        "-std=c++17",
-        "-Wno-unused-parameter", // Suppress unused parameter warnings from TensorRT headers
-        "-Wno-deprecated-declarations", // Suppress deprecated warnings from TensorRT headers
-    ];
-
-    let mut autocxx_build = autocxx_build::Builder::new(
-        "src/lib.rs",
-        [
-            transformed_include_dir_str.as_ref(),
-            cuda_shim_include_dir.as_str(),
-        ],
-    )
-    .extra_clang_args(&clang_args)
-    .build()
-    .expect("Failed to build autocxx bindings");
-
-    // Set C++17 standard and suppress warnings
-    if cfg!(target_os = "windows") && cfg!(target_env = "msvc") {
-        autocxx_build.flag("/std:c++17");
-        autocxx_build.flag("/wd4100"); // Disable unused parameter warning
-        autocxx_build.flag("/wd4996"); // Disable deprecated declaration warning
-    } else {
-        autocxx_build.flag("-std=c++17");
-        autocxx_build.flag("-Wno-unused-parameter"); // Suppress unused parameter warnings
-        autocxx_build.flag("-Wno-deprecated-declarations"); // Suppress deprecated warnings
-    }
-
-    autocxx_build.compile("trtx_autocxx");
+    cc_build.compile("trtx_shim");
 }

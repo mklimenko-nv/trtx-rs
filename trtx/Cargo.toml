@@ -13,10 +13,8 @@ categories = ["api-bindings", "science"]
 [dependencies]
 trtx-sys = { version = "0.5.0", path = "../trtx-sys", default-features = false }
 thiserror = "2.0"
-cxx = "1.0"
 libc = "0.2"
 libloading = { version = "0.9", optional = true }
-autocxx = { version = "0.30" }
 
 # cudarc for safe CUDA operations (required when real mode is enabled)
 # Using cuda-12050 as fallback; CUDA 13.x should be compatible
